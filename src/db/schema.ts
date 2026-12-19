@@ -702,4 +702,29 @@ export const calculatorPanels = mysqlTable("calculator_panels", {
 export type CalculatorPanel = typeof calculatorPanels.$inferSelect;
 export type NewCalculatorPanel = typeof calculatorPanels.$inferInsert;
 
+// ==========================================
+// 11. Expense Management
+// ==========================================
+export const expenses = mysqlTable("expenses", {
+  id: int("id").primaryKey().autoincrement(),
+  title: varchar("title", { length: 191 }).notNull(),
+  category: varchar("category", { length: 100 }).default("General").notNull(),
+  amount: decimal("amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  currency: varchar("currency", { length: 10 }).default("BDT").notNull(),
+  expenseDate: varchar("expense_date", { length: 20 }).notNull(),
+  paymentMethod: varchar("payment_method", { length: 50 }).default("cash").notNull(),
+  vendor: varchar("vendor", { length: 191 }),
+  referenceNo: varchar("reference_no", { length: 100 }),
+  receiptUrl: varchar("receipt_url", { length: 500 }),
+  status: mysqlEnum("status", ["pending", "approved", "paid", "rejected"]).default("paid").notNull(),
+  notes: text("notes"),
+  createdBy: int("created_by"),
+  createdByName: varchar("created_by_name", { length: 191 }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
+});
+
+export type Expense = typeof expenses.$inferSelect;
+export type NewExpense = typeof expenses.$inferInsert;
+
 
