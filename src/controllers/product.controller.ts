@@ -1,8 +1,29 @@
 import { Request, Response } from "express";
+import jwt from "jsonwebtoken";
 import { AuthenticatedRequest } from "../middleware/auth.js";
 import { db, pool } from "../db/index.js";
 import { products, inquiries, activityLogs } from "../db/schema.js";
 import { desc, eq } from "drizzle-orm";
+
+const hasValidAuthToken = (req: Request): boolean => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return false;
+  const token = authHeader.split(" ")[1];
+  const secret = process.env.JWT_SECRET || "super_secret_jwt_key_solvex_2026_change_in_production";
+  try {
+    jwt.verify(token, secret);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const toMoneyString = (val: unknown, fallback = "0.00"): string => {
+  if (val === undefined || val === null || val === "") return fallback;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return num.toFixed(2);
+};
 
 let columnsEnsured = false;
 
@@ -25,6 +46,8 @@ export const ensureProductsColumns = async () => {
       { name: "product_brand_id", definition: "INT NULL" },
       { name: "product_model_id", definition: "INT NULL" },
       { name: "sku", definition: "VARCHAR(100) NULL" },
+      { name: "purchase_price", definition: "DECIMAL(12, 2) NOT NULL DEFAULT 0.00" },
+      { name: "selling_price", definition: "DECIMAL(12, 2) NOT NULL DEFAULT 0.00" },
       { name: "features", definition: "JSON NULL" },
       { name: "is_featured", definition: "TINYINT(1) DEFAULT 0 NOT NULL" },
       { name: "is_upcoming", definition: "TINYINT(1) DEFAULT 0 NOT NULL" },
@@ -50,6 +73,13 @@ export const ensureProductsColumns = async () => {
       await pool.query(`ALTER TABLE products MODIFY COLUMN description LONGTEXT NULL`);
     } catch (_) {}
 
+    // Backfill selling_price from legacy price for existing rows where selling_price is still 0
+    try {
+      await pool.query(
+        `UPDATE products SET selling_price = price WHERE (selling_price IS NULL OR selling_price = 0) AND price > 0`
+      );
+    } catch (_) {}
+
     columnsEnsured = true;
   } catch (err) {
     console.error("Failed to ensure products table columns:", err);
@@ -71,6 +101,7 @@ export const getProducts = async (req: AuthenticatedRequest, res: Response): Pro
     await ensureProductsColumns();
 
     const includeDesc = req.query.include_description === "true";
+    const isAuthenticated = hasValidAuthToken(req);
 
     const [rows]: any = await pool.query(`
       SELECT 
@@ -78,6 +109,8 @@ export const getProducts = async (req: AuthenticatedRequest, res: Response): Pro
         p.title,
         p.category,
         p.price,
+        ${isAuthenticated ? "p.purchase_price," : ""}
+        COALESCE(NULLIF(p.selling_price, 0), p.price) AS selling_price,
         p.stock,
         p.status,
         p.image,
@@ -174,8 +207,13 @@ export const getProductById = async (req: Request, res: Response): Promise<void>
     }
 
     const row = rows[0];
-    const product = {
+    const isAuthenticated = hasValidAuthToken(req);
+    const product: any = {
       ...row,
+      selling_price:
+        row.selling_price !== undefined && Number(row.selling_price) > 0
+          ? row.selling_price
+          : row.price,
       features: safeJsonParse(row.features, []),
       gallery_images: safeJsonParse(row.gallery_images, []),
       datasheet_specs: safeJsonParse(row.datasheet_specs, []),
@@ -184,6 +222,10 @@ export const getProductById = async (req: Request, res: Response): Promise<void>
       is_featured: Boolean(row.is_featured),
       is_upcoming: Boolean(row.is_upcoming),
     };
+    // Never expose internal purchase/cost price to unauthenticated public callers
+    if (!isAuthenticated) {
+      delete product.purchase_price;
+    }
 
     res.json({ success: true, data: product });
   } catch (error: any) {
@@ -255,6 +297,8 @@ export const createProduct = async (req: AuthenticatedRequest, res: Response): P
       product_model_id,
       sku,
       price,
+      purchase_price,
+      selling_price,
       stock,
       status,
       features,
@@ -300,15 +344,20 @@ export const createProduct = async (req: AuthenticatedRequest, res: Response): P
 
     const isUpcomingBool = Boolean(is_upcoming);
     const finalStock = isUpcomingBool ? 0 : (Number(stock) || 0);
+    const resolvedSellingPrice = toMoneyString(
+      selling_price !== undefined && selling_price !== "" ? selling_price : price,
+      "0.00"
+    );
+    const resolvedPurchasePrice = toMoneyString(purchase_price, "0.00");
 
     const [result]: any = await pool.query(
       `
       INSERT INTO products (
         title, slug, category, sister_concern_id, product_category_id,
         product_sub_category_id, product_tree_category_id, product_brand_id,
-        product_model_id, sku, price, stock, status, features,
+        product_model_id, sku, price, purchase_price, selling_price, stock, status, features,
         description, image, gallery_images, datasheet_pdf, datasheet_specs, brochures, is_featured, is_upcoming, translations
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
       [
         title,
@@ -321,7 +370,9 @@ export const createProduct = async (req: AuthenticatedRequest, res: Response): P
         product_brand_id ? Number(product_brand_id) : null,
         product_model_id ? Number(product_model_id) : null,
         finalSku,
-        price ? price.toString() : "0.00",
+        resolvedSellingPrice,
+        resolvedPurchasePrice,
+        resolvedSellingPrice,
         finalStock,
         status || "published",
         featuresJson,
@@ -374,6 +425,8 @@ export const updateProduct = async (req: AuthenticatedRequest, res: Response): P
       product_model_id,
       sku,
       price,
+      purchase_price,
+      selling_price,
       stock,
       status,
       features,
@@ -401,6 +454,15 @@ export const updateProduct = async (req: AuthenticatedRequest, res: Response): P
     const translationsJson = translations !== undefined ? JSON.stringify(translations) : undefined;
 
     const resolvedStock = is_upcoming === true ? 0 : (stock !== undefined ? Number(stock) : undefined);
+    const resolvedSellingPrice =
+      selling_price !== undefined || price !== undefined
+        ? toMoneyString(
+            selling_price !== undefined && selling_price !== "" ? selling_price : price,
+            "0.00"
+          )
+        : null;
+    const resolvedPurchasePrice =
+      purchase_price !== undefined ? toMoneyString(purchase_price, "0.00") : null;
 
     await pool.query(
       `
@@ -416,6 +478,8 @@ export const updateProduct = async (req: AuthenticatedRequest, res: Response): P
         product_model_id = ?,
         sku = ?,
         price = COALESCE(?, price),
+        purchase_price = COALESCE(?, purchase_price),
+        selling_price = COALESCE(?, selling_price),
         stock = COALESCE(?, stock),
         status = COALESCE(?, status),
         features = COALESCE(?, features),
@@ -441,7 +505,9 @@ export const updateProduct = async (req: AuthenticatedRequest, res: Response): P
         product_brand_id ? Number(product_brand_id) : null,
         product_model_id ? Number(product_model_id) : null,
         sku || null,
-        price !== undefined ? price.toString() : null,
+        resolvedSellingPrice,
+        resolvedPurchasePrice,
+        resolvedSellingPrice,
         resolvedStock !== undefined ? resolvedStock : null,
         status || null,
         featuresJson || null,

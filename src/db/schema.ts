@@ -26,6 +26,8 @@ export const products = mysqlTable("products", {
   productModelId: int("product_model_id"),
   sku: varchar("sku", { length: 100 }),
   price: decimal("price", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  purchasePrice: decimal("purchase_price", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  sellingPrice: decimal("selling_price", { precision: 12, scale: 2 }).default("0.00").notNull(),
   stock: int("stock").default(0).notNull(),
   status: mysqlEnum("status", ["published", "draft", "archived"]).default("published").notNull(),
   features: json("features").$type<string[]>(),
