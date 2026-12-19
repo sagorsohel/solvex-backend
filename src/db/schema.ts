@@ -800,4 +800,94 @@ export type NewSale = typeof sales.$inferInsert;
 export type SaleItem = typeof saleItems.$inferSelect;
 export type NewSaleItem = typeof saleItems.$inferInsert;
 
+// ==========================================
+// 13. Suppliers, Purchases & Payment History
+// ==========================================
+export const suppliers = mysqlTable("suppliers", {
+  id: int("id").primaryKey().autoincrement(),
+  supplierCode: varchar("supplier_code", { length: 50 }).notNull().unique(),
+  name: varchar("name", { length: 191 }).notNull(),
+  company: varchar("company", { length: 191 }),
+  phone: varchar("phone", { length: 50 }).notNull(),
+  email: varchar("email", { length: 191 }),
+  address: text("address"),
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
+});
+
+export const purchases = mysqlTable("purchases", {
+  id: int("id").primaryKey().autoincrement(),
+  invoiceNo: varchar("invoice_no", { length: 50 }).notNull().unique(),
+  supplierRefNo: varchar("supplier_ref_no", { length: 100 }),
+  supplierId: int("supplier_id"),
+  supplierCode: varchar("supplier_code", { length: 50 }),
+  supplierName: varchar("supplier_name", { length: 191 }).notNull(),
+  supplierCompany: varchar("supplier_company", { length: 191 }),
+  supplierPhone: varchar("supplier_phone", { length: 50 }),
+  supplierEmail: varchar("supplier_email", { length: 191 }),
+  supplierAddress: text("supplier_address"),
+  purchaseDate: varchar("purchase_date", { length: 20 }).notNull(),
+  itemsGrossTotal: decimal("items_gross_total", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  lineDiscountTotal: decimal("line_discount_total", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  extraCosts: json("extra_costs").$type<Array<{ key: string; amount: number }>>(),
+  extraCostTotal: decimal("extra_cost_total", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  purchaseDiscountType: mysqlEnum("purchase_discount_type", ["amount", "percent"]).default("amount").notNull(),
+  purchaseDiscountValue: decimal("purchase_discount_value", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  purchaseDiscountAmount: decimal("purchase_discount_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  netTotal: decimal("net_total", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  paidAmount: decimal("paid_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  dueAmount: decimal("due_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  paymentMethod: varchar("payment_method", { length: 50 }).default("cash").notNull(),
+  paymentStatus: mysqlEnum("payment_status", ["paid", "partial", "due"]).default("paid").notNull(),
+  notes: text("notes"),
+  createdBy: int("created_by"),
+  createdByName: varchar("created_by_name", { length: 191 }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
+});
+
+export const purchaseItems = mysqlTable("purchase_items", {
+  id: int("id").primaryKey().autoincrement(),
+  purchaseId: int("purchase_id").notNull(),
+  productId: int("product_id"),
+  isNewProduct: boolean("is_new_product").default(false).notNull(),
+  productTitle: varchar("product_title", { length: 191 }).notNull(),
+  productSku: varchar("product_sku", { length: 100 }),
+  productCategory: varchar("product_category", { length: 100 }),
+  unitPurchasePrice: decimal("unit_purchase_price", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  unitSellingPrice: decimal("unit_selling_price", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  quantity: int("quantity").default(1).notNull(),
+  discountType: mysqlEnum("discount_type", ["amount", "percent"]).default("amount").notNull(),
+  discountValue: decimal("discount_value", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  discountAmount: decimal("discount_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  lineTotal: decimal("line_total", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export const supplierPayments = mysqlTable("supplier_payments", {
+  id: int("id").primaryKey().autoincrement(),
+  supplierId: int("supplier_id").notNull(),
+  purchaseId: int("purchase_id"),
+  invoiceNo: varchar("invoice_no", { length: 50 }),
+  paymentType: mysqlEnum("payment_type", ["initial", "due_settlement"]).default("due_settlement").notNull(),
+  amount: decimal("amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  paymentDate: varchar("payment_date", { length: 20 }).notNull(),
+  paymentMethod: varchar("payment_method", { length: 50 }).default("cash").notNull(),
+  referenceNo: varchar("reference_no", { length: 100 }),
+  notes: text("notes"),
+  recordedBy: int("recorded_by"),
+  recordedByName: varchar("recorded_by_name", { length: 191 }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export type Supplier = typeof suppliers.$inferSelect;
+export type NewSupplier = typeof suppliers.$inferInsert;
+export type Purchase = typeof purchases.$inferSelect;
+export type NewPurchase = typeof purchases.$inferInsert;
+export type PurchaseItem = typeof purchaseItems.$inferSelect;
+export type NewPurchaseItem = typeof purchaseItems.$inferInsert;
+export type SupplierPayment = typeof supplierPayments.$inferSelect;
+export type NewSupplierPayment = typeof supplierPayments.$inferInsert;
+
 

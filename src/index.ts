@@ -34,6 +34,7 @@ import calculatorRouter from "./routes/calculator.routes.js";
 import expenseRoutes from "./routes/expense.routes.js";
 import { salesRouter, customersRouter } from "./routes/sale.routes.js";
 import profitLossRoutes from "./routes/profit-loss.routes.js";
+import { purchasesRouter, suppliersRouter } from "./routes/purchase.routes.js";
 import { testDbConnection, pool } from "./db/index.js";
 import { ensureProductsColumns } from "./controllers/product.controller.js";
 import { ensureBlogTable } from "./controllers/blog.controller.js";
@@ -45,6 +46,7 @@ import { ensureCalculatorTables } from "./controllers/calculator.controller.js";
 import { ensureUsersColumns } from "./controllers/user.controller.js";
 import { ensureExpensesTable } from "./controllers/expense.controller.js";
 import { ensureSalesTables } from "./controllers/sale.controller.js";
+import { ensurePurchaseTables } from "./controllers/purchase.controller.js";
 import path from "path";
 
 dotenv.config();
@@ -133,6 +135,8 @@ app.use("/api/expenses", expenseRoutes);
 app.use("/api/sales", salesRouter);
 app.use("/api/customers", customersRouter);
 app.use("/api/profit-loss", profitLossRoutes);
+app.use("/api/purchases", purchasesRouter);
+app.use("/api/suppliers", suppliersRouter);
 
 
 // 404 Handler
@@ -161,6 +165,7 @@ const server = app.listen(PORT, async () => {
   await ensureCalculatorTables();
   await ensureExpensesTable();
   await ensureSalesTables();
+  await ensurePurchaseTables();
 
   // Sync any existing legacy images from ./uploads to persistent uploadsDir
   if (uploadsDir !== localUploadsDir && fs.existsSync(localUploadsDir)) {

@@ -1,0 +1,34 @@
+import { Router } from "express";
+import {
+  getSuppliers,
+  getSupplierById,
+  createSupplier,
+  updateSupplier,
+  deleteSupplier,
+  getPurchases,
+  getPurchaseById,
+  createPurchase,
+  settlePurchaseDue,
+  settleSupplierDue,
+  deletePurchase,
+} from "../controllers/purchase.controller.js";
+import { verifyToken, requirePermission } from "../middleware/auth.js";
+
+export const suppliersRouter = Router();
+suppliersRouter.use(verifyToken);
+suppliersRouter.get("/", requirePermission("purchases", "view"), getSuppliers);
+suppliersRouter.get("/:id", requirePermission("purchases", "view"), getSupplierById);
+suppliersRouter.post("/", requirePermission("purchases", "create"), createSupplier);
+suppliersRouter.post("/:id/settle-due", requirePermission("purchases", "edit"), settleSupplierDue);
+suppliersRouter.put("/:id", requirePermission("purchases", "edit"), updateSupplier);
+suppliersRouter.delete("/:id", requirePermission("purchases", "delete"), deleteSupplier);
+
+export const purchasesRouter = Router();
+purchasesRouter.use(verifyToken);
+purchasesRouter.get("/", requirePermission("purchases", "view"), getPurchases);
+purchasesRouter.get("/:id", requirePermission("purchases", "view"), getPurchaseById);
+purchasesRouter.post("/", requirePermission("purchases", "create"), createPurchase);
+purchasesRouter.patch("/:id/settle-due", requirePermission("purchases", "edit"), settlePurchaseDue);
+purchasesRouter.delete("/:id", requirePermission("purchases", "delete"), deletePurchase);
+
+export default purchasesRouter;
