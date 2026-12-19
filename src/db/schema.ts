@@ -840,6 +840,10 @@ export const purchases = mysqlTable("purchases", {
   dueAmount: decimal("due_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
   paymentMethod: varchar("payment_method", { length: 50 }).default("cash").notNull(),
   paymentStatus: mysqlEnum("payment_status", ["paid", "partial", "due"]).default("paid").notNull(),
+  receiveStatus: mysqlEnum("receive_status", ["pending", "received"]).default("pending").notNull(),
+  receivedAt: timestamp("received_at"),
+  receivedBy: int("received_by"),
+  receivedByName: varchar("received_by_name", { length: 191 }),
   notes: text("notes"),
   createdBy: int("created_by"),
   createdByName: varchar("created_by_name", { length: 191 }),
@@ -870,7 +874,7 @@ export const supplierPayments = mysqlTable("supplier_payments", {
   supplierId: int("supplier_id").notNull(),
   purchaseId: int("purchase_id"),
   invoiceNo: varchar("invoice_no", { length: 50 }),
-  paymentType: mysqlEnum("payment_type", ["initial", "due_settlement"]).default("due_settlement").notNull(),
+  paymentType: mysqlEnum("payment_type", ["initial", "due_settlement", "purchase_return"]).default("due_settlement").notNull(),
   amount: decimal("amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
   paymentDate: varchar("payment_date", { length: 20 }).notNull(),
   paymentMethod: varchar("payment_method", { length: 50 }).default("cash").notNull(),
@@ -889,5 +893,73 @@ export type PurchaseItem = typeof purchaseItems.$inferSelect;
 export type NewPurchaseItem = typeof purchaseItems.$inferInsert;
 export type SupplierPayment = typeof supplierPayments.$inferSelect;
 export type NewSupplierPayment = typeof supplierPayments.$inferInsert;
+
+// ==========================================
+// 14. Purchase Returns (Auto-Adjusting)
+// ==========================================
+export const purchaseReturns = mysqlTable("purchase_returns", {
+  id: int("id").primaryKey().autoincrement(),
+  returnNo: varchar("return_no", { length: 50 }).notNull().unique(),
+  purchaseId: int("purchase_id").notNull(),
+  invoiceNo: varchar("invoice_no", { length: 50 }).notNull(),
+  supplierId: int("supplier_id"),
+  supplierCode: varchar("supplier_code", { length: 50 }),
+  supplierName: varchar("supplier_name", { length: 191 }).notNull(),
+  supplierPhone: varchar("supplier_phone", { length: 50 }),
+  returnDate: varchar("return_date", { length: 20 }).notNull(),
+  totalReturnAmount: decimal("total_return_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  dueReduced: decimal("due_reduced", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  refundAmount: decimal("refund_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  refundCollected: decimal("refund_collected", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  refundDue: decimal("refund_due", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  refundStatus: mysqlEnum("refund_status", ["none", "pending", "partial", "collected"]).default("none").notNull(),
+  refundMethod: varchar("refund_method", { length: 50 }).default("cash").notNull(),
+  poNetBefore: decimal("po_net_before", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  poNetAfter: decimal("po_net_after", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  poDueBefore: decimal("po_due_before", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  poDueAfter: decimal("po_due_after", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  reason: varchar("reason", { length: 191 }).default("Damaged").notNull(),
+  notes: text("notes"),
+  recordedBy: int("recorded_by"),
+  recordedByName: varchar("recorded_by_name", { length: 191 }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export const purchaseReturnItems = mysqlTable("purchase_return_items", {
+  id: int("id").primaryKey().autoincrement(),
+  returnId: int("return_id").notNull(),
+  purchaseItemId: int("purchase_item_id"),
+  productId: int("product_id"),
+  productTitle: varchar("product_title", { length: 191 }).notNull(),
+  productSku: varchar("product_sku", { length: 100 }),
+  unitCost: decimal("unit_cost", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  quantity: int("quantity").default(1).notNull(),
+  lineTotal: decimal("line_total", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  reason: varchar("reason", { length: 191 }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export type PurchaseReturn = typeof purchaseReturns.$inferSelect;
+export type NewPurchaseReturn = typeof purchaseReturns.$inferInsert;
+export type PurchaseReturnItem = typeof purchaseReturnItems.$inferSelect;
+export type NewPurchaseReturnItem = typeof purchaseReturnItems.$inferInsert;
+
+export const returnRefundCollections = mysqlTable("return_refund_collections", {
+  id: int("id").primaryKey().autoincrement(),
+  returnId: int("return_id").notNull(),
+  returnNo: varchar("return_no", { length: 50 }).notNull(),
+  supplierId: int("supplier_id"),
+  amount: decimal("amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  collectionDate: varchar("collection_date", { length: 20 }).notNull(),
+  paymentMethod: varchar("payment_method", { length: 50 }).default("cash").notNull(),
+  referenceNo: varchar("reference_no", { length: 100 }),
+  notes: text("notes"),
+  recordedBy: int("recorded_by"),
+  recordedByName: varchar("recorded_by_name", { length: 191 }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export type ReturnRefundCollection = typeof returnRefundCollections.$inferSelect;
+export type NewReturnRefundCollection = typeof returnRefundCollections.$inferInsert;
 
 

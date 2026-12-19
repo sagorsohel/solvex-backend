@@ -82,6 +82,10 @@ export const ensurePurchaseTables = async (): Promise<void> => {
         due_amount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
         payment_method VARCHAR(50) NOT NULL DEFAULT 'cash',
         payment_status ENUM('paid', 'partial', 'due') NOT NULL DEFAULT 'paid',
+        receive_status ENUM('pending', 'received') NOT NULL DEFAULT 'pending',
+        received_at TIMESTAMP NULL,
+        received_by INT NULL,
+        received_by_name VARCHAR(191) NULL,
         notes TEXT NULL,
         created_by INT NULL,
         created_by_name VARCHAR(191) NULL,
@@ -135,6 +139,29 @@ export const ensurePurchaseTables = async (): Promise<void> => {
         INDEX idx_sup_pay_date (payment_date)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
+
+    // Safely migrate receive columns on existing purchases table (existing rows default to 'received' so stock isn't double-counted)
+    try {
+      const dbName = process.env.DB_NAME || "solvex_db";
+      const [cols]: any = await pool.query(
+        `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'purchases'`,
+        [dbName]
+      );
+      const colNames = new Set((cols || []).map((c: any) => String(c.COLUMN_NAME).toLowerCase()));
+      const alters: Array<{ col: string; def: string }> = [
+        { col: "receive_status", def: "ENUM('pending', 'received') NOT NULL DEFAULT 'received'" },
+        { col: "received_at", def: "TIMESTAMP NULL" },
+        { col: "received_by", def: "INT NULL" },
+        { col: "received_by_name", def: "VARCHAR(191) NULL" },
+      ];
+      for (const a of alters) {
+        if (!colNames.has(a.col)) {
+          await pool.query(`ALTER TABLE purchases ADD COLUMN \`${a.col}\` ${a.def}`);
+        }
+      }
+    } catch (migErr: any) {
+      console.warn("Purchase receive columns migration warning:", migErr?.message);
+    }
 
     tablesInitialized = true;
   } catch (err) {
@@ -253,6 +280,10 @@ const normalizePurchase = (row: any, items: any[] = [], payments: any[] = []) =>
   dueAmount: Number(row.due_amount) || 0,
   paymentMethod: row.payment_method || "cash",
   paymentStatus: row.payment_status || "paid",
+  receiveStatus: (row.receive_status || "received") as "pending" | "received",
+  receivedAt: row.received_at || null,
+  receivedBy: row.received_by ? Number(row.received_by) : null,
+  receivedByName: row.received_by_name || null,
   notes: row.notes || null,
   createdBy: row.created_by ? Number(row.created_by) : null,
   createdByName: row.created_by_name || null,
@@ -565,6 +596,8 @@ export const getPurchases = async (
 
     const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
     const status = typeof req.query.status === "string" ? req.query.status.trim() : "";
+    const receiveStatus =
+      typeof req.query.receiveStatus === "string" ? req.query.receiveStatus.trim() : "";
     const paymentMethod =
       typeof req.query.paymentMethod === "string" ? req.query.paymentMethod.trim() : "";
     const startDate = typeof req.query.startDate === "string" ? req.query.startDate.trim() : "";
@@ -585,6 +618,11 @@ export const getPurchases = async (
     if (status && ["paid", "partial", "due"].includes(status)) {
       whereClauses.push("payment_status = ?");
       params.push(status);
+    }
+
+    if (receiveStatus && ["pending", "received"].includes(receiveStatus)) {
+      whereClauses.push("receive_status = ?");
+      params.push(receiveStatus);
     }
 
     if (
@@ -658,7 +696,8 @@ export const getPurchases = async (
         COALESCE(SUM(CASE WHEN purchase_date LIKE ? THEN net_total ELSE 0 END), 0) AS thisMonthAmount,
         SUM(CASE WHEN payment_status = 'paid' THEN 1 ELSE 0 END) AS paidCount,
         SUM(CASE WHEN payment_status = 'partial' THEN 1 ELSE 0 END) AS partialCount,
-        SUM(CASE WHEN payment_status = 'due' THEN 1 ELSE 0 END) AS dueCount
+        SUM(CASE WHEN payment_status = 'due' THEN 1 ELSE 0 END) AS dueCount,
+        SUM(CASE WHEN receive_status = 'pending' THEN 1 ELSE 0 END) AS pendingReceiveCount
       FROM purchases
       `,
       [`${monthPrefix}%`]
@@ -685,6 +724,7 @@ export const getPurchases = async (
         paidCount: Number(s.paidCount) || 0,
         partialCount: Number(s.partialCount) || 0,
         dueCount: Number(s.dueCount) || 0,
+        pendingReceiveCount: Number(s.pendingReceiveCount) || 0,
       },
     });
   } catch (error: any) {
@@ -916,10 +956,11 @@ export const createPurchase = async (
         }
 
         const resolvedSell = sellPrice > 0 ? sellPrice : buyPrice;
+        // New products start with stock=0 until the PO is explicitly received into inventory
         const [prodRes]: any = await connection.query(
           `INSERT INTO products
             (title, slug, category, sku, price, purchase_price, selling_price, stock, status, description, image, sister_concern_id, product_category_id, product_sub_category_id, product_tree_category_id, product_brand_id, features, gallery_images, datasheet_specs, brochures, is_featured, is_upcoming, translations)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, ?, ?, '[]', '[]', '[]', '[]', 0, 0, '{}')`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'published', ?, ?, ?, ?, ?, ?, ?, '[]', '[]', '[]', '[]', 0, 0, '{}')`,
           [
             productTitle,
             slug,
@@ -928,7 +969,6 @@ export const createPurchase = async (
             resolvedSell.toFixed(2),
             buyPrice.toFixed(2),
             resolvedSell.toFixed(2),
-            qty,
             rawItem.description ? String(rawItem.description).trim() : null,
             rawItem.image ? String(rawItem.image).trim() : null,
             rawItem.sisterConcernId ? Number(rawItem.sisterConcernId) : null,
@@ -960,6 +1000,7 @@ export const createPurchase = async (
         productSku = prod.sku || null;
         productCategory = prod.category || productCategory;
 
+        // Stock is only incremented when this PO is explicitly marked Received in Purchase History
         if (updateProductPrices) {
           const nextSell =
             sellPrice > 0
@@ -970,18 +1011,11 @@ export const createPurchase = async (
 
           await connection.query(
             `UPDATE products
-             SET stock = stock + ?,
-                 purchase_price = ?,
+             SET purchase_price = ?,
                  selling_price = ?,
-                 price = ?,
-                 is_upcoming = 0
+                 price = ?
              WHERE id = ?`,
-            [qty, buyPrice.toFixed(2), nextSell.toFixed(2), nextSell.toFixed(2), productId]
-          );
-        } else {
-          await connection.query(
-            `UPDATE products SET stock = stock + ?, is_upcoming = 0 WHERE id = ?`,
-            [qty, productId]
+            [buyPrice.toFixed(2), nextSell.toFixed(2), nextSell.toFixed(2), productId]
           );
         }
       }
@@ -1068,8 +1102,8 @@ export const createPurchase = async (
         (invoice_no, supplier_ref_no, supplier_id, supplier_code, supplier_name, supplier_company, supplier_phone, supplier_email, supplier_address,
          purchase_date, items_gross_total, line_discount_total, extra_costs, extra_cost_total,
          purchase_discount_type, purchase_discount_value, purchase_discount_amount,
-         net_total, paid_amount, due_amount, payment_method, payment_status, notes, created_by, created_by_name)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         net_total, paid_amount, due_amount, payment_method, payment_status, receive_status, notes, created_by, created_by_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
       [
         invoiceNo,
         supplierRefNo ? String(supplierRefNo).trim() : null,
@@ -1170,7 +1204,7 @@ export const createPurchase = async (
 
     res.status(201).json({
       success: true,
-      message: `Purchase ${invoiceNo} completed successfully.`,
+      message: `Purchase ${invoiceNo} created (Pending Receive). Click "Receive Stock" in Purchase History to add items to inventory.`,
       data: normalizePurchase(
         createdPo[0],
         (createdItems || []).map(normalizePurchaseItem),
@@ -1476,6 +1510,119 @@ export const settleSupplierDue = async (
   }
 };
 
+/**
+ * PATCH /api/purchases/:id/receive
+ * Marks a pending purchase order as Received and adds all item quantities into products.stock.
+ */
+export const receivePurchase = async (
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> => {
+  await ensurePurchaseTables();
+  const id = Number(req.params.id);
+  if (!Number.isFinite(id)) {
+    res.status(400).json({ success: false, message: "Invalid purchase ID" });
+    return;
+  }
+
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+
+    const [poRows]: any = await connection.query(
+      "SELECT * FROM purchases WHERE id = ? FOR UPDATE",
+      [id]
+    );
+    if (!poRows || poRows.length === 0) {
+      await connection.rollback();
+      res.status(404).json({ success: false, message: "Purchase invoice not found." });
+      return;
+    }
+
+    const po = poRows[0];
+    if (po.receive_status === "received") {
+      await connection.rollback();
+      res.status(400).json({
+        success: false,
+        message: `Purchase #${po.invoice_no} has already been received into inventory.`,
+      });
+      return;
+    }
+
+    const [itemRows]: any = await connection.query(
+      "SELECT product_id, product_title, quantity FROM purchase_items WHERE purchase_id = ?",
+      [id]
+    );
+
+    let totalUnitsAdded = 0;
+    for (const item of itemRows || []) {
+      const qty = Math.floor(Number(item.quantity) || 0);
+      if (item.product_id && qty > 0) {
+        await connection.query(
+          "UPDATE products SET stock = stock + ?, is_upcoming = 0 WHERE id = ?",
+          [qty, Number(item.product_id)]
+        );
+        totalUnitsAdded += qty;
+      }
+    }
+
+    await connection.query(
+      `UPDATE purchases
+       SET receive_status = 'received',
+           received_at = NOW(),
+           received_by = ?,
+           received_by_name = ?,
+           updated_at = NOW()
+       WHERE id = ?`,
+      [req.user?.id || null, req.user?.name || "Admin", id]
+    );
+
+    await connection.commit();
+
+    try {
+      await db.insert(activityLogs).values({
+        userId: req.user?.id || 1,
+        userName: req.user?.name || "Admin",
+        action: `Received Stock (${po.invoice_no})`,
+        details: `Added ${totalUnitsAdded} unit(s) from ${po.supplier_name} into inventory.`,
+        ipAddress: req.ip || "127.0.0.1",
+      });
+    } catch (_) {}
+
+    const [updatedRows]: any = await pool.query("SELECT * FROM purchases WHERE id = ?", [id]);
+    const [items]: any = await pool.query(
+      "SELECT * FROM purchase_items WHERE purchase_id = ? ORDER BY id ASC",
+      [id]
+    );
+    const [payments]: any = await pool.query(
+      "SELECT * FROM supplier_payments WHERE purchase_id = ? ORDER BY payment_date DESC, id DESC",
+      [id]
+    );
+
+    res.json({
+      success: true,
+      message: `Received ${totalUnitsAdded} unit(s) from #${po.invoice_no} into inventory stock!`,
+      data: normalizePurchase(
+        updatedRows[0],
+        (items || []).map(normalizePurchaseItem),
+        (payments || []).map(normalizeSupplierPayment)
+      ),
+    });
+  } catch (error: any) {
+    try {
+      await connection.rollback();
+    } catch (_) {}
+    console.error("receivePurchase Error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to receive purchase stock",
+      error: error.message,
+    });
+  } finally {
+    connection.release();
+  }
+};
+
 export const deletePurchase = async (
   req: AuthenticatedRequest,
   res: Response
@@ -1503,7 +1650,7 @@ export const deletePurchase = async (
       return;
     }
 
-    if (reverseStock) {
+    if (reverseStock && poRows[0].receive_status === "received") {
       const [itemRows]: any = await connection.query(
         "SELECT product_id, quantity FROM purchase_items WHERE purchase_id = ?",
         [id]

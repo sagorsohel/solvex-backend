@@ -8,6 +8,7 @@ import {
   getPurchases,
   getPurchaseById,
   createPurchase,
+  receivePurchase,
   settlePurchaseDue,
   settleSupplierDue,
   deletePurchase,
@@ -28,6 +29,7 @@ purchasesRouter.use(verifyToken);
 purchasesRouter.get("/", requirePermission("purchases", "view"), getPurchases);
 purchasesRouter.get("/:id", requirePermission("purchases", "view"), getPurchaseById);
 purchasesRouter.post("/", requirePermission("purchases", "create"), createPurchase);
+purchasesRouter.patch("/:id/receive", requirePermission("purchases", "edit"), receivePurchase);
 purchasesRouter.patch("/:id/settle-due", requirePermission("purchases", "edit"), settlePurchaseDue);
 purchasesRouter.delete("/:id", requirePermission("purchases", "delete"), deletePurchase);
 
