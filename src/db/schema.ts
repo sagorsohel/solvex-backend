@@ -729,4 +729,75 @@ export const expenses = mysqlTable("expenses", {
 export type Expense = typeof expenses.$inferSelect;
 export type NewExpense = typeof expenses.$inferInsert;
 
+// ==========================================
+// 12. Customers & Sales POS System
+// ==========================================
+export const customers = mysqlTable("customers", {
+  id: int("id").primaryKey().autoincrement(),
+  customerCode: varchar("customer_code", { length: 50 }).notNull().unique(),
+  name: varchar("name", { length: 191 }).notNull(),
+  phone: varchar("phone", { length: 50 }).notNull(),
+  email: varchar("email", { length: 191 }),
+  company: varchar("company", { length: 191 }),
+  address: text("address"),
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
+});
+
+export const sales = mysqlTable("sales", {
+  id: int("id").primaryKey().autoincrement(),
+  invoiceNo: varchar("invoice_no", { length: 50 }).notNull().unique(),
+  customerId: int("customer_id"),
+  customerCode: varchar("customer_code", { length: 50 }),
+  customerName: varchar("customer_name", { length: 191 }).notNull(),
+  customerPhone: varchar("customer_phone", { length: 50 }),
+  customerEmail: varchar("customer_email", { length: 191 }),
+  customerCompany: varchar("customer_company", { length: 191 }),
+  customerAddress: text("customer_address"),
+  saleDate: varchar("sale_date", { length: 20 }).notNull(),
+  grossTotal: decimal("gross_total", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  lineDiscountTotal: decimal("line_discount_total", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  saleDiscountType: mysqlEnum("sale_discount_type", ["amount", "percent"]).default("amount").notNull(),
+  saleDiscountValue: decimal("sale_discount_value", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  saleDiscountAmount: decimal("sale_discount_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  netTotal: decimal("net_total", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  paidAmount: decimal("paid_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  dueAmount: decimal("due_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  totalCost: decimal("total_cost", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  totalProfit: decimal("total_profit", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  paymentMethod: varchar("payment_method", { length: 50 }).default("cash").notNull(),
+  paymentStatus: mysqlEnum("payment_status", ["paid", "partial", "due"]).default("paid").notNull(),
+  notes: text("notes"),
+  createdBy: int("created_by"),
+  createdByName: varchar("created_by_name", { length: 191 }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
+});
+
+export const saleItems = mysqlTable("sale_items", {
+  id: int("id").primaryKey().autoincrement(),
+  saleId: int("sale_id").notNull(),
+  productId: int("product_id"),
+  productTitle: varchar("product_title", { length: 191 }).notNull(),
+  productSku: varchar("product_sku", { length: 100 }),
+  productCategory: varchar("product_category", { length: 100 }),
+  purchasePrice: decimal("purchase_price", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  unitPrice: decimal("unit_price", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  quantity: int("quantity").default(1).notNull(),
+  discountType: mysqlEnum("discount_type", ["amount", "percent"]).default("amount").notNull(),
+  discountValue: decimal("discount_value", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  discountAmount: decimal("discount_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  lineTotal: decimal("line_total", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  lineProfit: decimal("line_profit", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export type Customer = typeof customers.$inferSelect;
+export type NewCustomer = typeof customers.$inferInsert;
+export type Sale = typeof sales.$inferSelect;
+export type NewSale = typeof sales.$inferInsert;
+export type SaleItem = typeof saleItems.$inferSelect;
+export type NewSaleItem = typeof saleItems.$inferInsert;
+
 
