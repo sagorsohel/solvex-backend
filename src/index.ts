@@ -33,6 +33,7 @@ import pageHeaderRoutes from "./routes/page-header.routes.js";
 import calculatorRouter from "./routes/calculator.routes.js";
 import expenseRoutes from "./routes/expense.routes.js";
 import { salesRouter, customersRouter } from "./routes/sale.routes.js";
+import profitLossRoutes from "./routes/profit-loss.routes.js";
 import { testDbConnection, pool } from "./db/index.js";
 import { ensureProductsColumns } from "./controllers/product.controller.js";
 import { ensureBlogTable } from "./controllers/blog.controller.js";
@@ -131,6 +132,7 @@ app.use("/api/calculator", calculatorRouter);
 app.use("/api/expenses", expenseRoutes);
 app.use("/api/sales", salesRouter);
 app.use("/api/customers", customersRouter);
+app.use("/api/profit-loss", profitLossRoutes);
 
 
 // 404 Handler
