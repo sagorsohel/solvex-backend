@@ -1,5 +1,8 @@
 import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
+import { eq } from "drizzle-orm";
+import { db } from "../db/index.js";
+import { users } from "../db/schema.js";
 
 export type PermissionAction = "view" | "create" | "edit" | "delete";
 
@@ -71,24 +74,90 @@ export const requireRole = (allowedRoles: Array<string>) => {
   };
 };
 
+const MODULE_LABELS: Record<string, string> = {
+  inventory: "Inventory & Branches",
+  products_settings: "Products Settings",
+  sales: "Sales & Customers",
+  purchases: "Purchases, Suppliers & Service Providers",
+  expenses: "Expenses",
+  profit_loss: "Profit & Loss",
+  financial_report: "Full Accounts Report",
+  balance: "Fund Balance",
+  shareholders: "Shareholders",
+  banks: "Banks & Loans",
+  users: "Users & Access",
+  products: "Products",
+  services: "Services",
+  projects: "Projects",
+  blogs: "Blogs",
+  testimonials: "Testimonials",
+  inquiries: "Inquiries",
+  board_members: "Board Members",
+  about: "About Page",
+  homepage: "Homepage",
+  solar_calculator: "Solar Calculator",
+  page_headers: "Page Headers",
+  site_settings: "Site Settings",
+  settings: "Settings",
+};
+
 /**
  * Granular module-level permission middleware
- * Allows super_admin automatically, or validates user's specific permissions.
+ * Reads live user role/status/permissions from database so permission edits
+ * apply immediately without forcing users to re-login.
  */
 export const requirePermission = (moduleName: string, action: PermissionAction) => {
-  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+  return async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
     if (!req.user) {
       res.status(401).json({ success: false, message: "Authentication required." });
       return;
     }
 
+    let role = req.user.role;
+    let status = "active";
+    let perms = req.user.permissions;
+
+    try {
+      if (req.user.id) {
+        const rows = await db
+          .select({
+            role: users.role,
+            status: users.status,
+            permissions: users.permissions,
+          })
+          .from(users)
+          .where(eq(users.id, Number(req.user.id)))
+          .limit(1);
+
+        if (rows && rows.length > 0) {
+          role = rows[0].role;
+          status = rows[0].status || "active";
+          perms = (rows[0].permissions as any) || null;
+          req.user.role = role;
+          req.user.permissions = perms;
+        }
+      }
+    } catch (_) {
+      // Fallback to token payload if DB lookup temporarily unavailable
+    }
+
+    if (status === "inactive") {
+      res.status(403).json({
+        success: false,
+        code: "ACCOUNT_INACTIVE",
+        module: moduleName,
+        action,
+        message: "Your account is currently inactive. Please contact your Super Admin.",
+      });
+      return;
+    }
+
     // Super Admin has full unrestricted access
-    if (req.user.role === "super_admin") {
+    if (role === "super_admin") {
       next();
       return;
     }
 
-    const perms = req.user.permissions;
     if (perms && typeof perms === "object") {
       const modPerm = perms[moduleName];
       if (modPerm && typeof modPerm === "object" && modPerm[action] === true) {
@@ -98,14 +167,18 @@ export const requirePermission = (moduleName: string, action: PermissionAction) 
     }
 
     // Legacy fallback: if user role is "admin" with no granular permissions configured
-    if (req.user.role === "admin" && (!perms || Object.keys(perms).length === 0)) {
+    if (role === "admin" && (!perms || Object.keys(perms).length === 0)) {
       next();
       return;
     }
 
+    const label = MODULE_LABELS[moduleName] || moduleName.replace(/_/g, " ");
     res.status(403).json({
       success: false,
-      message: `Forbidden: You do not have permission to ${action} ${moduleName.replace("_", " ")}.`,
+      code: "PERMISSION_DENIED",
+      module: moduleName,
+      action,
+      message: `You do not have permission to ${action} ${label}.`,
     });
   };
 };
