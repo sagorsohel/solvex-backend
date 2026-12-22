@@ -282,29 +282,6 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       console.warn("Database error during login:", dbError.message);
     }
 
-    // Direct fallback check if DB had connection blip
-    if (email === "admin@solvexgloballtd.com" && password === "12345678") {
-      const token = jwt.sign(
-        {
-          id: DEMO_ADMIN.id,
-          email: DEMO_ADMIN.email,
-          role: DEMO_ADMIN.role,
-          name: DEMO_ADMIN.name,
-          permissions: DEMO_ADMIN.permissions,
-        },
-        JWT_SECRET,
-        { expiresIn: JWT_EXPIRES_IN as any }
-      );
-
-      res.json({
-        success: true,
-        message: "Login successful (Admin Authorized).",
-        token,
-        user: DEMO_ADMIN,
-      });
-      return;
-    }
-
     res.status(401).json({ success: false, message: "Invalid email or password." });
   } catch (error: any) {
     res.status(500).json({ success: false, message: "Internal server error", error: error.message });
@@ -381,9 +358,6 @@ const parseEnvSuperAdmins = (): SuperAdminSeedEntry[] => {
   const singlePassword = process.env.ACCOUNTING_SUPER_ADMIN_PASSWORD;
   if (singleEmail && singlePassword) {
     pushEntry(singleEmail, singlePassword, "Accounting Super Admin");
-  } else if (entries.length === 0) {
-    // Fallback only if no env superadmin is configured
-    pushEntry("samun247@gmail.com", "ePHd8C1TH>^.cV=PwZt8", "Accounting Super Admin");
   }
 
   return entries;
