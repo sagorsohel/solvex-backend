@@ -311,6 +311,70 @@ export const login = async (req: Request, res: Response): Promise<void> => {
   }
 };
 
+/**
+ * Ensures the Accounting Panel Super Administrator account exists in the database
+ * with active status, full permissions, and the configured password hash.
+ */
+export const ensureAccountingSuperAdmin = async (): Promise<void> => {
+  try {
+    await ensureUsersColumns();
+    const email = (
+      process.env.ACCOUNTING_SUPER_ADMIN_EMAIL || "samun247@gmail.com"
+    )
+      .trim()
+      .toLowerCase();
+    const rawPassword =
+      process.env.ACCOUNTING_SUPER_ADMIN_PASSWORD || "ePHd8C1TH>^.cV=PwZt8";
+    const fullPermissions = getFullPermissions();
+
+    const existing = await db
+      .select()
+      .from(users)
+      .where(eq(users.email, email))
+      .limit(1);
+
+    if (existing.length > 0) {
+      const user = existing[0];
+      const passwordMatches = await bcrypt.compare(rawPassword, user.password);
+      const needsUpdate =
+        !passwordMatches ||
+        user.role !== "super_admin" ||
+        user.status !== "active" ||
+        !user.permissions;
+
+      if (needsUpdate) {
+        const updatePayload: Record<string, any> = {
+          role: "super_admin",
+          status: "active",
+          permissions: fullPermissions,
+        };
+        if (!passwordMatches) {
+          const salt = await bcrypt.genSalt(10);
+          updatePayload.password = await bcrypt.hash(rawPassword, salt);
+        }
+        await db.update(users).set(updatePayload).where(eq(users.id, user.id));
+        console.log(`✅ Accounting Super Admin updated for ${email}`);
+      }
+      return;
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    const hashedPassword = await bcrypt.hash(rawPassword, salt);
+
+    await db.insert(users).values({
+      name: "Accounting Super Admin",
+      email,
+      password: hashedPassword,
+      role: "super_admin",
+      status: "active",
+      permissions: fullPermissions,
+    });
+    console.log(`✅ Accounting Super Admin created for ${email}`);
+  } catch (err: any) {
+    console.warn("ensureAccountingSuperAdmin warning:", err?.message || err);
+  }
+};
+
 export const getMe = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   try {
     if (!req.user) {

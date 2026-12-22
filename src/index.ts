@@ -36,6 +36,9 @@ import { salesRouter, customersRouter } from "./routes/sale.routes.js";
 import profitLossRoutes from "./routes/profit-loss.routes.js";
 import { purchasesRouter, suppliersRouter } from "./routes/purchase.routes.js";
 import purchaseReturnRoutes from "./routes/purchase-return.routes.js";
+import inventoryRoutes from "./routes/inventory.routes.js";
+import shareholderRoutes from "./routes/shareholder.routes.js";
+import serviceProviderRoutes from "./routes/service-provider.routes.js";
 import { testDbConnection, pool } from "./db/index.js";
 import { ensureProductsColumns } from "./controllers/product.controller.js";
 import { ensureBlogTable } from "./controllers/blog.controller.js";
@@ -45,10 +48,14 @@ import { ensureAboutPageColumns } from "./controllers/about.controller.js";
 import { ensurePageHeadersTable } from "./controllers/page-header.controller.js";
 import { ensureCalculatorTables } from "./controllers/calculator.controller.js";
 import { ensureUsersColumns } from "./controllers/user.controller.js";
+import { ensureAccountingSuperAdmin } from "./controllers/auth.controller.js";
 import { ensureExpensesTable } from "./controllers/expense.controller.js";
 import { ensureSalesTables } from "./controllers/sale.controller.js";
 import { ensurePurchaseTables } from "./controllers/purchase.controller.js";
 import { ensurePurchaseReturnTables } from "./controllers/purchase-return.controller.js";
+import { ensureInventoryTable } from "./controllers/inventory.controller.js";
+import { ensureShareholderTables } from "./controllers/shareholder.controller.js";
+import { ensureServiceProviderTables } from "./controllers/service-provider.controller.js";
 import path from "path";
 
 dotenv.config();
@@ -140,6 +147,9 @@ app.use("/api/profit-loss", profitLossRoutes);
 app.use("/api/purchases", purchasesRouter);
 app.use("/api/suppliers", suppliersRouter);
 app.use("/api/purchase-returns", purchaseReturnRoutes);
+app.use("/api/inventory", inventoryRoutes);
+app.use("/api/shareholders", shareholderRoutes);
+app.use("/api/service-providers", serviceProviderRoutes);
 
 
 // 404 Handler
@@ -159,7 +169,11 @@ const server = app.listen(PORT, async () => {
   console.log(`📁 Uploads Storage Directory: ${uploadsDir}`);
   await testDbConnection();
   await ensureUsersColumns();
+  await ensureAccountingSuperAdmin();
   await ensureProductsColumns();
+  await ensureInventoryTable();
+  await ensureShareholderTables();
+  await ensureServiceProviderTables();
   await ensureBlogTable();
   await ensureSiteSettingsTable();
   await ensureTestimonialsTable();

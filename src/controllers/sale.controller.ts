@@ -937,7 +937,7 @@ export const createSale = async (
 
       if (productId) {
         const [prodRows]: any = await connection.query(
-          "SELECT id, title, sku, category, price, purchase_price, selling_price, stock, is_upcoming FROM products WHERE id = ? FOR UPDATE",
+          "SELECT id, title, sku, category, price, purchase_price, selling_price, stock, is_upcoming FROM inventory_items WHERE id = ? FOR UPDATE",
           [productId]
         );
         if (!prodRows || prodRows.length === 0) {
@@ -971,7 +971,7 @@ export const createSale = async (
 
         if (!prod.is_upcoming) {
           await connection.query(
-            "UPDATE products SET stock = GREATEST(stock - ?, 0) WHERE id = ?",
+            "UPDATE inventory_items SET stock = GREATEST(stock - ?, 0) WHERE id = ?",
             [qty, productId]
           );
         }
@@ -1271,7 +1271,7 @@ export const deleteSale = async (
       for (const item of itemRows || []) {
         if (item.product_id && Number(item.quantity) > 0) {
           await connection.query(
-            "UPDATE products SET stock = stock + ? WHERE id = ?",
+            "UPDATE inventory_items SET stock = stock + ? WHERE id = ?",
             [Number(item.quantity), Number(item.product_id)]
           );
         }

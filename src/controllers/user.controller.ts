@@ -59,6 +59,12 @@ export const getFullPermissions = () => {
     "page_headers",
     "users",
     "settings",
+    "sales",
+    "purchases",
+    "expenses",
+    "profit_loss",
+    "inventory",
+    "shareholders",
   ];
   const perms: Record<string, { view: boolean; create: boolean; edit: boolean; delete: boolean }> = {};
   for (const m of modules) {

@@ -2,7 +2,7 @@ import { Response } from "express";
 import { AuthenticatedRequest } from "../middleware/auth.js";
 import { db, pool } from "../db/index.js";
 import { activityLogs } from "../db/schema.js";
-import { ensureProductsColumns, generateUniqueSku } from "./product.controller.js";
+import { ensureInventoryTable, generateUniqueInventorySku } from "./inventory.controller.js";
 
 let tablesInitialized = false;
 
@@ -38,7 +38,7 @@ export const ensurePurchaseTables = async (): Promise<void> => {
   if (tablesInitialized) return;
 
   try {
-    await ensureProductsColumns();
+    await ensureInventoryTable();
 
     await pool.query(`
       CREATE TABLE IF NOT EXISTS suppliers (
@@ -944,23 +944,23 @@ export const createPurchase = async (
         const slug = `${slugify(productTitle)}-${Date.now().toString().slice(-4)}`;
         let finalSku = productSku;
         if (!finalSku) {
-          finalSku = await generateUniqueSku();
+          finalSku = await generateUniqueInventorySku(connection);
         } else {
           const [existsSku]: any = await connection.query(
-            "SELECT id FROM products WHERE sku = ? LIMIT 1",
+            "SELECT id FROM inventory_items WHERE sku = ? LIMIT 1",
             [finalSku]
           );
           if (existsSku && existsSku.length > 0) {
-            finalSku = await generateUniqueSku();
+            finalSku = await generateUniqueInventorySku(connection);
           }
         }
 
         const resolvedSell = sellPrice > 0 ? sellPrice : buyPrice;
-        // New products start with stock=0 until the PO is explicitly received into inventory
+        // New inventory items start with stock=0 until the PO is explicitly received into inventory
         const [prodRes]: any = await connection.query(
-          `INSERT INTO products
-            (title, slug, category, sku, price, purchase_price, selling_price, stock, status, description, image, sister_concern_id, product_category_id, product_sub_category_id, product_tree_category_id, product_brand_id, features, gallery_images, datasheet_specs, brochures, is_featured, is_upcoming, translations)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'published', ?, ?, ?, ?, ?, ?, ?, '[]', '[]', '[]', '[]', 0, 0, '{}')`,
+          `INSERT INTO inventory_items
+            (title, slug, category, sku, price, purchase_price, selling_price, stock, status, description, image, sister_concern_id, product_category_id, product_sub_category_id, product_tree_category_id, product_brand_id, is_upcoming)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'published', ?, ?, ?, ?, ?, ?, ?, 0)`,
           [
             productTitle,
             slug,
@@ -983,7 +983,7 @@ export const createPurchase = async (
         productSku = finalSku;
       } else {
         const [prodRows]: any = await connection.query(
-          "SELECT id, title, sku, category, purchase_price, selling_price, price, stock FROM products WHERE id = ? FOR UPDATE",
+          "SELECT id, title, sku, category, purchase_price, selling_price, price, stock FROM inventory_items WHERE id = ? FOR UPDATE",
           [Number(rawItem.productId)]
         );
         if (!prodRows || prodRows.length === 0) {
@@ -1010,7 +1010,7 @@ export const createPurchase = async (
               : Number(prod.price) || 0;
 
           await connection.query(
-            `UPDATE products
+            `UPDATE inventory_items
              SET purchase_price = ?,
                  selling_price = ?,
                  price = ?
@@ -1559,7 +1559,7 @@ export const receivePurchase = async (
       const qty = Math.floor(Number(item.quantity) || 0);
       if (item.product_id && qty > 0) {
         await connection.query(
-          "UPDATE products SET stock = stock + ?, is_upcoming = 0 WHERE id = ?",
+          "UPDATE inventory_items SET stock = stock + ?, is_upcoming = 0 WHERE id = ?",
           [qty, Number(item.product_id)]
         );
         totalUnitsAdded += qty;
@@ -1658,7 +1658,7 @@ export const deletePurchase = async (
       for (const item of itemRows || []) {
         if (item.product_id && Number(item.quantity) > 0) {
           await connection.query(
-            "UPDATE products SET stock = GREATEST(stock - ?, 0) WHERE id = ?",
+            "UPDATE inventory_items SET stock = GREATEST(stock - ?, 0) WHERE id = ?",
             [Number(item.quantity), Number(item.product_id)]
           );
         }

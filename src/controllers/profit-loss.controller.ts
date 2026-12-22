@@ -1,7 +1,6 @@
 import { Response } from "express";
 import { AuthenticatedRequest } from "../middleware/auth.js";
 import { pool } from "../db/index.js";
-import { ensureExpensesTable } from "./expense.controller.js";
 import { ensureSalesTables } from "./sale.controller.js";
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
@@ -11,14 +10,12 @@ export const getProfitLossReport = async (
   res: Response
 ): Promise<void> => {
   try {
-    await Promise.all([ensureExpensesTable(), ensureSalesTables()]);
+    await ensureSalesTables();
 
     const startDate =
       typeof req.query.startDate === "string" ? req.query.startDate.trim() : "";
     const endDate =
       typeof req.query.endDate === "string" ? req.query.endDate.trim() : "";
-    const entryType =
-      typeof req.query.entryType === "string" ? req.query.entryType.trim() : "all";
     const status =
       typeof req.query.status === "string" ? req.query.status.trim() : "all";
     const category =
@@ -37,7 +34,7 @@ export const getProfitLossReport = async (
     const hasStart = Boolean(startDate && /^\d{4}-\d{2}-\d{2}$/.test(startDate));
     const hasEnd = Boolean(endDate && /^\d{4}-\d{2}-\d{2}$/.test(endDate));
 
-    // 1. Load sales within date range
+    // Load sales within date range (strictly product buy vs sell — no expenses)
     const saleWhere: string[] = [];
     const saleParams: any[] = [];
     if (hasStart) {
@@ -80,24 +77,7 @@ export const getProfitLossReport = async (
       }
     }
 
-    // 2. Load expenses within date range
-    const expWhere: string[] = [];
-    const expParams: any[] = [];
-    if (hasStart) {
-      expWhere.push("expense_date >= ?");
-      expParams.push(startDate);
-    }
-    if (hasEnd) {
-      expWhere.push("expense_date <= ?");
-      expParams.push(endDate);
-    }
-    const expWhereSql = expWhere.length > 0 ? `WHERE ${expWhere.join(" AND ")}` : "";
-    const [expenseRows]: any = await pool.query(
-      `SELECT * FROM expenses ${expWhereSql} ORDER BY expense_date DESC, id DESC`,
-      expParams
-    );
-
-    // Collect distinct categories for filter dropdown
+    // Collect distinct product categories for filter dropdown
     const categorySet = new Set<string>();
     for (const s of saleRows || []) {
       const items = itemsBySaleId[Number(s.id)] || [];
@@ -105,15 +85,10 @@ export const getProfitLossReport = async (
         if (it.productCategory) categorySet.add(it.productCategory);
       }
     }
-    for (const e of expenseRows || []) {
-      if (e.category) categorySet.add(e.category);
-    }
 
-    // 3. Build unified ledger rows
-    type LedgerRow = {
+    type SaleLedgerRow = {
       id: string;
       recordId: number;
-      type: "sale" | "expense";
       date: string;
       reference: string;
       title: string;
@@ -122,20 +97,20 @@ export const getProfitLossReport = async (
       paymentMethod: string;
       status: string;
       currency: string;
+      units: number;
       revenue: number;
       cogs: number;
-      expense: number;
       discount: number;
       profitImpact: number;
+      marginPct: number;
       paidAmount: number;
       dueAmount: number;
       notes: string | null;
       recordedBy: string | null;
-      items?: any[];
-      receiptUrl?: string | null;
+      items: any[];
     };
 
-    const allRows: LedgerRow[] = [];
+    const allRows: SaleLedgerRow[] = [];
 
     for (const s of saleRows || []) {
       const items = itemsBySaleId[Number(s.id)] || [];
@@ -151,14 +126,14 @@ export const getProfitLossReport = async (
 
       const revenue = round2(Number(s.net_total) || 0);
       const cogs = round2(Number(s.total_cost) || 0);
-      const profit = round2(Number(s.total_profit) || revenue - cogs);
+      const profit = round2(revenue - cogs);
+      const marginPct = revenue > 0 ? round2((profit / revenue) * 100) : 0;
       const totalUnits = items.reduce((sum, i) => sum + (Number(i.quantity) || 0), 0);
       const itemNames = items.map((i) => i.productTitle).join(", ");
 
       allRows.push({
         id: `sale-${s.id}`,
         recordId: Number(s.id),
-        type: "sale",
         date: s.sale_date,
         reference: s.invoice_no,
         title: s.customer_name,
@@ -169,13 +144,14 @@ export const getProfitLossReport = async (
         paymentMethod: s.payment_method || "cash",
         status: s.payment_status || "paid",
         currency: "BDT",
+        units: totalUnits,
         revenue,
         cogs,
-        expense: 0,
         discount: round2(
           (Number(s.line_discount_total) || 0) + (Number(s.sale_discount_amount) || 0)
         ),
         profitImpact: profit,
+        marginPct,
         paidAmount: round2(Number(s.paid_amount) || 0),
         dueAmount: round2(Number(s.due_amount) || 0),
         notes: s.notes || null,
@@ -184,63 +160,27 @@ export const getProfitLossReport = async (
       });
     }
 
-    for (const e of expenseRows || []) {
-      const amount = round2(Number(e.amount) || 0);
-      const currency = e.currency || "BDT";
-      const isRejected = e.status === "rejected";
-      // Non-BDT or rejected expenses do not deduct from BDT net profit
-      const countsInBdtPnl = !isRejected && currency === "BDT";
-
-      allRows.push({
-        id: `exp-${e.id}`,
-        recordId: Number(e.id),
-        type: "expense",
-        date: e.expense_date,
-        reference: e.reference_no || `EXP-${String(e.id).padStart(4, "0")}`,
-        title: e.title,
-        subtitle: e.vendor ? `Vendor: ${e.vendor}` : "Operating expense",
-        category: e.category || "General",
-        paymentMethod: e.payment_method || "cash",
-        status: e.status || "paid",
-        currency,
-        revenue: 0,
-        cogs: 0,
-        expense: amount,
-        discount: 0,
-        profitImpact: countsInBdtPnl ? round2(-amount) : 0,
-        paidAmount: e.status === "paid" ? amount : 0,
-        dueAmount: e.status === "pending" || e.status === "approved" ? amount : 0,
-        notes: e.notes || null,
-        recordedBy: e.created_by_name || null,
-        receiptUrl: e.receipt_url || null,
-      });
-    }
-
-    // 4. Apply filters
+    // Apply filters
     const filteredRows = allRows.filter((row) => {
-      if (entryType !== "all" && row.type !== entryType) return false;
       if (status !== "all" && row.status !== status) return false;
       if (paymentMethod !== "all" && row.paymentMethod !== paymentMethod) return false;
 
       if (category !== "all") {
-        if (row.type === "expense") {
-          if (row.category !== category) return false;
-        } else {
-          const hasMatchingCat = (row.items || []).some(
-            (it) => it.productCategory === category
-          );
-          if (!hasMatchingCat && row.category !== category) return false;
-        }
+        const hasMatchingCat = row.items.some((it) => it.productCategory === category);
+        if (!hasMatchingCat && row.category !== category) return false;
       }
 
       if (outcome === "profit" && row.profitImpact <= 0) return false;
       if (outcome === "loss" && row.profitImpact >= 0) return false;
+      if (outcome === "breakeven" && row.profitImpact !== 0) return false;
 
       if (search) {
+        const itemSkus = row.items.map((it) => it.productSku || "").join(" ");
         const haystack = [
           row.reference,
           row.title,
           row.subtitle,
+          itemSkus,
           row.category,
           row.notes || "",
           row.paymentMethod,
@@ -255,17 +195,15 @@ export const getProfitLossReport = async (
       return true;
     });
 
-    // 5. Sort
+    // Sort
     filteredRows.sort((a, b) => {
-      const amountA = a.type === "sale" ? a.revenue : a.expense;
-      const amountB = b.type === "sale" ? b.revenue : b.expense;
       switch (sortBy) {
         case "date_asc":
           return a.date.localeCompare(b.date) || a.recordId - b.recordId;
         case "amount_desc":
-          return amountB - amountA;
+          return b.revenue - a.revenue;
         case "amount_asc":
-          return amountA - amountB;
+          return a.revenue - b.revenue;
         case "profit_desc":
           return b.profitImpact - a.profitImpact;
         case "profit_asc":
@@ -276,84 +214,66 @@ export const getProfitLossReport = async (
       }
     });
 
-    // 6. Compute summary from filtered rows
+    // Compute summary strictly from product sales & purchase cost
     let totalRevenue = 0;
     let totalCollected = 0;
     let totalDue = 0;
     let totalCogs = 0;
     let totalDiscounts = 0;
-    let totalExpenses = 0;
-    let saleCount = 0;
-    let expenseCount = 0;
-    const otherCurrencyExpenses: Record<string, number> = {};
+    let totalUnitsSold = 0;
+    let profitSaleCount = 0;
+    let lossSaleCount = 0;
 
     const dailyMap = new Map<
       string,
       {
         date: string;
         salesCount: number;
-        expenseCount: number;
+        unitsSold: number;
         revenue: number;
         cogs: number;
+        discount: number;
         grossProfit: number;
-        expenses: number;
         netProfit: number;
       }
     >();
 
-    const ensureDay = (date: string) => {
-      if (!dailyMap.has(date)) {
-        dailyMap.set(date, {
-          date,
+    for (const row of filteredRows) {
+      if (!dailyMap.has(row.date)) {
+        dailyMap.set(row.date, {
+          date: row.date,
           salesCount: 0,
-          expenseCount: 0,
+          unitsSold: 0,
           revenue: 0,
           cogs: 0,
+          discount: 0,
           grossProfit: 0,
-          expenses: 0,
           netProfit: 0,
         });
       }
-      return dailyMap.get(date)!;
-    };
+      const day = dailyMap.get(row.date)!;
 
-    for (const row of filteredRows) {
-      const day = ensureDay(row.date);
-      if (row.type === "sale") {
-        saleCount += 1;
-        totalRevenue = round2(totalRevenue + row.revenue);
-        totalCollected = round2(totalCollected + row.paidAmount);
-        totalDue = round2(totalDue + row.dueAmount);
-        totalCogs = round2(totalCogs + row.cogs);
-        totalDiscounts = round2(totalDiscounts + row.discount);
+      totalRevenue = round2(totalRevenue + row.revenue);
+      totalCollected = round2(totalCollected + row.paidAmount);
+      totalDue = round2(totalDue + row.dueAmount);
+      totalCogs = round2(totalCogs + row.cogs);
+      totalDiscounts = round2(totalDiscounts + row.discount);
+      totalUnitsSold += row.units;
 
-        day.salesCount += 1;
-        day.revenue = round2(day.revenue + row.revenue);
-        day.cogs = round2(day.cogs + row.cogs);
-        day.grossProfit = round2(day.revenue - day.cogs);
-      } else {
-        expenseCount += 1;
-        if (row.status !== "rejected") {
-          if (row.currency === "BDT") {
-            totalExpenses = round2(totalExpenses + row.expense);
-            day.expenseCount += 1;
-            day.expenses = round2(day.expenses + row.expense);
-          } else {
-            otherCurrencyExpenses[row.currency] = round2(
-              (otherCurrencyExpenses[row.currency] || 0) + row.expense
-            );
-          }
-        }
-      }
-      day.netProfit = round2(day.grossProfit - day.expenses);
+      if (row.profitImpact > 0) profitSaleCount += 1;
+      else if (row.profitImpact < 0) lossSaleCount += 1;
+
+      day.salesCount += 1;
+      day.unitsSold += row.units;
+      day.revenue = round2(day.revenue + row.revenue);
+      day.cogs = round2(day.cogs + row.cogs);
+      day.discount = round2(day.discount + row.discount);
+      day.grossProfit = round2(day.revenue - day.cogs);
+      day.netProfit = day.grossProfit;
     }
 
-    const grossProfit = round2(totalRevenue - totalCogs);
-    const netProfit = round2(grossProfit - totalExpenses);
-    const grossMarginPct =
-      totalRevenue > 0 ? round2((grossProfit / totalRevenue) * 100) : 0;
-    const netMarginPct =
-      totalRevenue > 0 ? round2((netProfit / totalRevenue) * 100) : 0;
+    const netProfit = round2(totalRevenue - totalCogs);
+    const marginPct = totalRevenue > 0 ? round2((netProfit / totalRevenue) * 100) : 0;
 
     const dailyBreakdown = Array.from(dailyMap.values()).sort((a, b) =>
       b.date.localeCompare(a.date)
@@ -367,15 +287,15 @@ export const getProfitLossReport = async (
         totalDue,
         totalCogs,
         totalDiscounts,
-        grossProfit,
-        grossMarginPct,
-        totalExpenses,
-        otherCurrencyExpenses,
+        totalUnitsSold,
+        grossProfit: netProfit,
+        grossMarginPct: marginPct,
         netProfit,
-        netMarginPct,
+        netMarginPct: marginPct,
         isLoss: netProfit < 0,
-        saleCount,
-        expenseCount,
+        saleCount: filteredRows.length,
+        profitSaleCount,
+        lossSaleCount,
         totalEntries: filteredRows.length,
       },
       rows: filteredRows,

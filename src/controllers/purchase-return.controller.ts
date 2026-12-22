@@ -635,10 +635,10 @@ export const createPurchaseReturn = async (
       const lineTotal = round2(effectiveUnitCost * qty);
       totalReturnAmount = round2(totalReturnAmount + lineTotal);
 
-      // Decrement product stock
+      // Decrement accounting inventory stock (separate from main panel products)
       if (poItem.product_id) {
         await connection.query(
-          "UPDATE products SET stock = GREATEST(stock - ?, 0) WHERE id = ?",
+          "UPDATE inventory_items SET stock = GREATEST(stock - ?, 0) WHERE id = ?",
           [qty, Number(poItem.product_id)]
         );
       }
