@@ -1087,9 +1087,11 @@ export const createPurchase = async (
       }
     }
 
-    // 4. Overall discount & final total
+    // 4. Overall discount & final total for SUPPLIER
+    // Extra costs are tracked separately (for Service Providers & landed cost breakdown)
+    // and are NOT added to the supplier's payable/due total.
     const itemsNet = round2(Math.max(0, itemsGrossTotal - lineDiscountTotal));
-    const overallBase = round2(itemsNet + extraCostTotal);
+    const overallBase = itemsNet;
     const discType: "amount" | "percent" =
       purchaseDiscountType === "percent" ? "percent" : "amount";
     const discVal = Math.max(0, Number(purchaseDiscountValue) || 0);

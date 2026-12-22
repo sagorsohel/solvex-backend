@@ -66,6 +66,8 @@ export const getFullPermissions = () => {
     "inventory",
     "shareholders",
     "banks",
+    "balance",
+    "financial_report",
   ];
   const perms: Record<string, { view: boolean; create: boolean; edit: boolean; delete: boolean }> = {};
   for (const m of modules) {

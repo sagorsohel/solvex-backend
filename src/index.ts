@@ -41,6 +41,8 @@ import shareholderRoutes from "./routes/shareholder.routes.js";
 import serviceProviderRoutes from "./routes/service-provider.routes.js";
 import { branchesRouter, branchTransfersRouter } from "./routes/branch.routes.js";
 import bankRoutes from "./routes/bank.routes.js";
+import balanceRoutes from "./routes/balance.routes.js";
+import financialReportRoutes from "./routes/financial-report.routes.js";
 import { testDbConnection, pool } from "./db/index.js";
 import { ensureProductsColumns } from "./controllers/product.controller.js";
 import { ensureBlogTable } from "./controllers/blog.controller.js";
@@ -60,6 +62,7 @@ import { ensureShareholderTables } from "./controllers/shareholder.controller.js
 import { ensureServiceProviderTables } from "./controllers/service-provider.controller.js";
 import { ensureBranchTables } from "./controllers/branch.controller.js";
 import { ensureBankTables } from "./controllers/bank.controller.js";
+import { ensureBalanceTable } from "./controllers/balance.controller.js";
 import path from "path";
 
 dotenv.config();
@@ -157,6 +160,8 @@ app.use("/api/service-providers", serviceProviderRoutes);
 app.use("/api/branches", branchesRouter);
 app.use("/api/branch-transfers", branchTransfersRouter);
 app.use("/api/banks", bankRoutes);
+app.use("/api/balance", balanceRoutes);
+app.use("/api/financial-report", financialReportRoutes);
 
 
 // 404 Handler
@@ -183,6 +188,7 @@ const server = app.listen(PORT, async () => {
   await ensureServiceProviderTables();
   await ensureBranchTables();
   await ensureBankTables();
+  await ensureBalanceTable();
   await ensureBlogTable();
   await ensureSiteSettingsTable();
   await ensureTestimonialsTable();

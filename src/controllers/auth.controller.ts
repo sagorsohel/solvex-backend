@@ -311,65 +311,139 @@ export const login = async (req: Request, res: Response): Promise<void> => {
   }
 };
 
+interface SuperAdminSeedEntry {
+  name: string;
+  email: string;
+  password: string;
+}
+
+const parseEnvSuperAdmins = (): SuperAdminSeedEntry[] => {
+  const entries: SuperAdminSeedEntry[] = [];
+  const seen = new Set<string>();
+
+  const pushEntry = (emailRaw: string, passwordRaw: string, nameRaw?: string) => {
+    const email = (emailRaw || "").trim().toLowerCase();
+    const password = (passwordRaw || "").trim();
+    if (!email || !password || !email.includes("@")) return;
+    if (seen.has(email)) return;
+    seen.add(email);
+    entries.push({
+      name: (nameRaw || "").trim() || "Super Admin",
+      email,
+      password,
+    });
+  };
+
+  // 1. Optional multi-superadmin list via SUPER_ADMINS
+  // Supports JSON array: [{"name":"...","email":"...","password":"..."}]
+  // OR comma/semicolon-separated: email:password,email2:password2
+  // OR pipe-separated: name|email|password
+  const rawList = (process.env.SUPER_ADMINS || "").trim();
+  if (rawList) {
+    if (rawList.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(rawList);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (item && typeof item === "object") {
+              pushEntry(item.email, item.password, item.name);
+            }
+          }
+        }
+      } catch (err: any) {
+        console.warn("Invalid SUPER_ADMINS JSON in .env:", err?.message || err);
+      }
+    } else {
+      const items = rawList
+        .split(/[;\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const item of items) {
+        if (item.includes("|")) {
+          const parts = item.split("|");
+          if (parts.length >= 3) {
+            pushEntry(parts[1], parts.slice(2).join("|"), parts[0]);
+          } else if (parts.length === 2) {
+            pushEntry(parts[0], parts[1]);
+          }
+        } else {
+          const colonIdx = item.indexOf(":");
+          if (colonIdx > 0) {
+            pushEntry(item.slice(0, colonIdx), item.slice(colonIdx + 1));
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Single accounting superadmin env (backward-compatible)
+  const singleEmail = process.env.ACCOUNTING_SUPER_ADMIN_EMAIL;
+  const singlePassword = process.env.ACCOUNTING_SUPER_ADMIN_PASSWORD;
+  if (singleEmail && singlePassword) {
+    pushEntry(singleEmail, singlePassword, "Accounting Super Admin");
+  } else if (entries.length === 0) {
+    // Fallback only if no env superadmin is configured
+    pushEntry("samun247@gmail.com", "ePHd8C1TH>^.cV=PwZt8", "Accounting Super Admin");
+  }
+
+  return entries;
+};
+
 /**
- * Ensures the Accounting Panel Super Administrator account exists in the database
+ * Ensures configured Super Administrator account(s) exist in the database
  * with active status, full permissions, and the configured password hash.
  */
 export const ensureAccountingSuperAdmin = async (): Promise<void> => {
   try {
     await ensureUsersColumns();
-    const email = (
-      process.env.ACCOUNTING_SUPER_ADMIN_EMAIL || "samun247@gmail.com"
-    )
-      .trim()
-      .toLowerCase();
-    const rawPassword =
-      process.env.ACCOUNTING_SUPER_ADMIN_PASSWORD || "ePHd8C1TH>^.cV=PwZt8";
+    const superAdmins = parseEnvSuperAdmins();
     const fullPermissions = getFullPermissions();
 
-    const existing = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, email))
-      .limit(1);
+    for (const admin of superAdmins) {
+      const existing = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, admin.email))
+        .limit(1);
 
-    if (existing.length > 0) {
-      const user = existing[0];
-      const passwordMatches = await bcrypt.compare(rawPassword, user.password);
-      const needsUpdate =
-        !passwordMatches ||
-        user.role !== "super_admin" ||
-        user.status !== "active" ||
-        !user.permissions;
+      if (existing.length > 0) {
+        const user = existing[0];
+        const passwordMatches = await bcrypt.compare(admin.password, user.password);
+        const needsUpdate =
+          !passwordMatches ||
+          user.role !== "super_admin" ||
+          user.status !== "active" ||
+          !user.permissions;
 
-      if (needsUpdate) {
-        const updatePayload: Record<string, any> = {
-          role: "super_admin",
-          status: "active",
-          permissions: fullPermissions,
-        };
-        if (!passwordMatches) {
-          const salt = await bcrypt.genSalt(10);
-          updatePayload.password = await bcrypt.hash(rawPassword, salt);
+        if (needsUpdate) {
+          const updatePayload: Record<string, any> = {
+            role: "super_admin",
+            status: "active",
+            permissions: fullPermissions,
+          };
+          if (!passwordMatches) {
+            const salt = await bcrypt.genSalt(10);
+            updatePayload.password = await bcrypt.hash(admin.password, salt);
+          }
+          await db.update(users).set(updatePayload).where(eq(users.id, user.id));
+          console.log(`✅ Super Admin updated for ${admin.email}`);
         }
-        await db.update(users).set(updatePayload).where(eq(users.id, user.id));
-        console.log(`✅ Accounting Super Admin updated for ${email}`);
+        continue;
       }
-      return;
+
+      const salt = await bcrypt.genSalt(10);
+      const hashedPassword = await bcrypt.hash(admin.password, salt);
+
+      await db.insert(users).values({
+        name: admin.name,
+        email: admin.email,
+        password: hashedPassword,
+        role: "super_admin",
+        status: "active",
+        permissions: fullPermissions,
+      });
+      console.log(`✅ Super Admin created for ${admin.email}`);
     }
-
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(rawPassword, salt);
-
-    await db.insert(users).values({
-      name: "Accounting Super Admin",
-      email,
-      password: hashedPassword,
-      role: "super_admin",
-      status: "active",
-      permissions: fullPermissions,
-    });
-    console.log(`✅ Accounting Super Admin created for ${email}`);
   } catch (err: any) {
     console.warn("ensureAccountingSuperAdmin warning:", err?.message || err);
   }
