@@ -4,6 +4,7 @@ import { db, pool } from "../db/index.js";
 import { activityLogs } from "../db/schema.js";
 import { ensureInventoryTable, generateUniqueInventorySku } from "./inventory.controller.js";
 import { ensureServiceProviderTables } from "./service-provider.controller.js";
+import { checkPeriodLocked } from "./period-closing.controller.js";
 
 let tablesInitialized = false;
 
@@ -1120,6 +1121,16 @@ export const createPurchase = async (
       purchaseDate && /^\d{4}-\d{2}-\d{2}$/.test(String(purchaseDate))
         ? String(purchaseDate)
         : new Date().toISOString().slice(0, 10);
+
+    const lock = await checkPeriodLocked(cleanDate);
+    if (lock.locked) {
+      await connection.rollback();
+      res.status(423).json({
+        success: false,
+        message: `Accounting period ${lock.label} is closed and locked. Unlock it from Dividend & Closing before recording purchases in this period.`,
+      });
+      return;
+    }
 
     const invoiceNo = await generateNextCode(connection, "purchases", "invoice_no", "PO");
 

@@ -3,6 +3,7 @@ import { AuthenticatedRequest } from "../middleware/auth.js";
 import { db, pool } from "../db/index.js";
 import { activityLogs } from "../db/schema.js";
 import { ensureProductsColumns } from "./product.controller.js";
+import { checkPeriodLocked } from "./period-closing.controller.js";
 
 let tablesInitialized = false;
 
@@ -1051,6 +1052,16 @@ export const createSale = async (
       saleDate && /^\d{4}-\d{2}-\d{2}$/.test(String(saleDate))
         ? String(saleDate)
         : new Date().toISOString().slice(0, 10);
+
+    const lock = await checkPeriodLocked(cleanDate);
+    if (lock.locked) {
+      await connection.rollback();
+      res.status(423).json({
+        success: false,
+        message: `Accounting period ${lock.label} is closed and locked. Unlock it from Dividend & Closing before recording sales in this period.`,
+      });
+      return;
+    }
 
     const invoiceNo = await generateNextCode(connection, "sales", "invoice_no", "INV");
 

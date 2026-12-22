@@ -775,3 +775,301 @@ export const getFullFinancialReport = async (
     });
   }
 };
+
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+const bucketOfDays = (days: number): "d0_30" | "d31_60" | "d61_90" | "d90_plus" => {
+  if (days <= 30) return "d0_30";
+  if (days <= 60) return "d31_60";
+  if (days <= 90) return "d61_90";
+  return "d90_plus";
+};
+
+const daysBetweenToday = (dateStr?: string | null): number => {
+  if (!dateStr) return 0;
+  const d = new Date(dateStr.includes("T") ? dateStr : `${dateStr}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return 0;
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const diff = Math.floor((today.getTime() - d.getTime()) / (1000 * 60 * 60 * 24));
+  return Math.max(0, diff);
+};
+
+/**
+ * GET /api/financial-report/analytics?year=2026
+ * Returns:
+ * - 12-month Sales vs Expenses vs Net Profit trend
+ * - Top 10 Selling Products (units, revenue, profit)
+ * - Customer & Supplier Due Aging (0-30, 31-60, 61-90, 90+ days)
+ */
+export const getFinancialAnalytics = async (
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> => {
+  try {
+    await Promise.all([
+      ensureSalesTables(),
+      ensurePurchaseTables(),
+      ensureExpensesTable(),
+      ensureServiceProviderTables(),
+      ensureBankTables(),
+    ]);
+
+    const rawYear = String(req.query.year || "").trim();
+    const year = /^\d{4}$/.test(rawYear) ? rawYear : String(new Date().getFullYear());
+    const yearStart = `${year}-01-01`;
+    const yearEnd = `${year}-12-31`;
+
+    // Initialize 12 months
+    const monthMap = new Map<
+      string,
+      {
+        monthKey: string;
+        label: string;
+        salesRevenue: number;
+        cogs: number;
+        grossProfit: number;
+        operatingExpenses: number;
+        serviceAndExtra: number;
+        loanInterest: number;
+        netProfit: number;
+      }
+    >();
+    for (let i = 0; i < 12; i++) {
+      const mm = String(i + 1).padStart(2, "0");
+      const key = `${year}-${mm}`;
+      monthMap.set(key, {
+        monthKey: key,
+        label: SHORT_MONTHS[i],
+        salesRevenue: 0,
+        cogs: 0,
+        grossProfit: 0,
+        operatingExpenses: 0,
+        serviceAndExtra: 0,
+        loanInterest: 0,
+        netProfit: 0,
+      });
+    }
+
+    // 1. Monthly Sales
+    const [mSales]: any = await pool.query(
+      `SELECT LEFT(sale_date, 7) AS mk,
+        COALESCE(SUM(net_total), 0) AS rev,
+        COALESCE(SUM(total_cost), 0) AS cogs,
+        COALESCE(SUM(total_profit), 0) AS gp
+       FROM sales
+       WHERE sale_date >= ? AND sale_date <= ?
+       GROUP BY LEFT(sale_date, 7)`,
+      [yearStart, yearEnd]
+    );
+    for (const r of mSales || []) {
+      const slot = monthMap.get(r.mk);
+      if (slot) {
+        slot.salesRevenue = round2(Number(r.rev) || 0);
+        slot.cogs = round2(Number(r.cogs) || 0);
+        slot.grossProfit = round2(Number(r.gp) || 0);
+      }
+    }
+
+    // 2. Monthly Operating Expenses (BDT, non-rejected)
+    const [mExp]: any = await pool.query(
+      `SELECT LEFT(expense_date, 7) AS mk, COALESCE(SUM(amount), 0) AS amt
+       FROM expenses
+       WHERE status <> 'rejected' AND (currency IS NULL OR currency = '' OR currency = 'BDT')
+         AND expense_date >= ? AND expense_date <= ?
+       GROUP BY LEFT(expense_date, 7)`,
+      [yearStart, yearEnd]
+    );
+    for (const r of mExp || []) {
+      const slot = monthMap.get(r.mk);
+      if (slot) slot.operatingExpenses = round2(Number(r.amt) || 0);
+    }
+
+    // 3. Monthly Service Provider Bills
+    const [mSp]: any = await pool.query(
+      `SELECT LEFT(service_date, 7) AS mk, COALESCE(SUM(amount), 0) AS amt
+       FROM service_provider_logs
+       WHERE service_date >= ? AND service_date <= ?
+       GROUP BY LEFT(service_date, 7)`,
+      [yearStart, yearEnd]
+    );
+    for (const r of mSp || []) {
+      const slot = monthMap.get(r.mk);
+      if (slot) slot.serviceAndExtra = round2(slot.serviceAndExtra + (Number(r.amt) || 0));
+    }
+
+    // 4. Monthly Unlinked PO Extra Costs (no double count)
+    const [mPoExtra]: any = await pool.query(
+      `SELECT LEFT(purchase_date, 7) AS mk, extra_costs
+       FROM purchases
+       WHERE extra_cost_total > 0 AND purchase_date >= ? AND purchase_date <= ?`,
+      [yearStart, yearEnd]
+    );
+    for (const row of mPoExtra || []) {
+      const slot = monthMap.get(row.mk);
+      if (!slot) continue;
+      for (const ec of parseJsonArray(row.extra_costs)) {
+        const amt = Number(ec?.amount) || 0;
+        const hasSp = Boolean(ec?.serviceProviderId && Number(ec.serviceProviderId) > 0);
+        if (amt > 0 && !hasSp) {
+          slot.serviceAndExtra = round2(slot.serviceAndExtra + amt);
+        }
+      }
+    }
+
+    // 5. Monthly Loan Interest Paid
+    const [mInt]: any = await pool.query(
+      `SELECT LEFT(payment_date, 7) AS mk, COALESCE(SUM(interest_paid), 0) AS amt
+       FROM bank_loan_repayments
+       WHERE payment_date >= ? AND payment_date <= ?
+       GROUP BY LEFT(payment_date, 7)`,
+      [yearStart, yearEnd]
+    );
+    for (const r of mInt || []) {
+      const slot = monthMap.get(r.mk);
+      if (slot) slot.loanInterest = round2(Number(r.amt) || 0);
+    }
+
+    const monthlyTrend = Array.from(monthMap.values()).map((m) => ({
+      ...m,
+      totalCosts: round2(m.operatingExpenses + m.serviceAndExtra + m.loanInterest),
+      netProfit: round2(m.grossProfit - m.operatingExpenses - m.serviceAndExtra - m.loanInterest),
+    }));
+
+    // Available years dropdown
+    const [yearRows]: any = await pool.query(`
+      SELECT DISTINCT LEFT(d, 4) AS yr FROM (
+        SELECT sale_date AS d FROM sales
+        UNION ALL SELECT purchase_date AS d FROM purchases
+        UNION ALL SELECT expense_date AS d FROM expenses
+      ) t WHERE d IS NOT NULL AND d <> '' ORDER BY yr DESC
+    `);
+    const yearsSet = new Set<string>([String(new Date().getFullYear()), year]);
+    for (const yr of yearRows || []) {
+      if (/^\d{4}$/.test(String(yr.yr || ""))) yearsSet.add(String(yr.yr));
+    }
+
+    // Top 10 Selling Products (for selected year)
+    const [topProdRows]: any = await pool.query(
+      `SELECT
+        COALESCE(si.product_id, 0) AS productId,
+        si.product_title AS productTitle,
+        MAX(si.product_sku) AS productSku,
+        COALESCE(SUM(si.quantity), 0) AS unitsSold,
+        COALESCE(SUM(si.line_total), 0) AS revenue,
+        COALESCE(SUM(si.purchase_price * si.quantity), 0) AS cost,
+        COALESCE(SUM(si.line_profit), 0) AS profit
+       FROM sale_items si
+       INNER JOIN sales s ON s.id = si.sale_id
+       WHERE s.sale_date >= ? AND s.sale_date <= ?
+       GROUP BY COALESCE(si.product_id, 0), si.product_title
+       ORDER BY revenue DESC
+       LIMIT 10`,
+      [yearStart, yearEnd]
+    );
+
+    const topProducts = (topProdRows || []).map((p: any) => ({
+      productId: Number(p.productId),
+      productTitle: p.productTitle,
+      productSku: p.productSku || null,
+      unitsSold: Number(p.unitsSold) || 0,
+      revenue: round2(Number(p.revenue) || 0),
+      cost: round2(Number(p.cost) || 0),
+      profit: round2(Number(p.profit) || 0),
+    }));
+
+    // Due Aging — Customers (Live)
+    const [dueSales]: any = await pool.query(
+      `SELECT id, invoice_no AS refNo, customer_name AS name, customer_phone AS phone,
+              sale_date AS txDate, due_amount AS dueAmount
+       FROM sales
+       WHERE due_amount > 0
+       ORDER BY sale_date ASC`
+    );
+    const makeEmptyBuckets = () => ({
+      d0_30: { label: "0–30 Days", count: 0, amount: 0 },
+      d31_60: { label: "31–60 Days", count: 0, amount: 0 },
+      d61_90: { label: "61–90 Days", count: 0, amount: 0 },
+      d90_plus: { label: "90+ Days", count: 0, amount: 0 },
+    });
+
+    const custBuckets = makeEmptyBuckets();
+    const custItems: any[] = [];
+    for (const s of dueSales || []) {
+      const days = daysBetweenToday(s.txDate);
+      const b = bucketOfDays(days);
+      const amt = round2(Number(s.dueAmount) || 0);
+      custBuckets[b].count += 1;
+      custBuckets[b].amount = round2(custBuckets[b].amount + amt);
+      custItems.push({
+        id: Number(s.id),
+        refNo: s.refNo,
+        name: s.name,
+        phone: s.phone || "",
+        txDate: s.txDate,
+        daysOverdue: days,
+        bucket: b,
+        bucketLabel: custBuckets[b].label,
+        dueAmount: amt,
+      });
+    }
+
+    // Due Aging — Suppliers (Live)
+    const [duePurchases]: any = await pool.query(
+      `SELECT id, invoice_no AS refNo, supplier_name AS name, supplier_phone AS phone,
+              purchase_date AS txDate, due_amount AS dueAmount
+       FROM purchases
+       WHERE due_amount > 0
+       ORDER BY purchase_date ASC`
+    );
+    const supBuckets = makeEmptyBuckets();
+    const supItems: any[] = [];
+    for (const p of duePurchases || []) {
+      const days = daysBetweenToday(p.txDate);
+      const b = bucketOfDays(days);
+      const amt = round2(Number(p.dueAmount) || 0);
+      supBuckets[b].count += 1;
+      supBuckets[b].amount = round2(supBuckets[b].amount + amt);
+      supItems.push({
+        id: Number(p.id),
+        refNo: p.refNo,
+        name: p.name,
+        phone: p.phone || "",
+        txDate: p.txDate,
+        daysOverdue: days,
+        bucket: b,
+        bucketLabel: supBuckets[b].label,
+        dueAmount: amt,
+      });
+    }
+
+    res.json({
+      success: true,
+      data: {
+        year,
+        availableYears: Array.from(yearsSet).sort().reverse(),
+        monthlyTrend,
+        topProducts,
+        dueAging: {
+          customers: {
+            buckets: custBuckets,
+            totalDue: round2(custItems.reduce((s, i) => s + i.dueAmount, 0)),
+            items: custItems,
+          },
+          suppliers: {
+            buckets: supBuckets,
+            totalDue: round2(supItems.reduce((s, i) => s + i.dueAmount, 0)),
+            items: supItems,
+          },
+        },
+      },
+    });
+  } catch (err: any) {
+    console.error("getFinancialAnalytics Error:", err);
+    res.status(500).json({
+      success: false,
+      message: "Failed to load financial analytics",
+      error: err?.message,
+    });
+  }
+};

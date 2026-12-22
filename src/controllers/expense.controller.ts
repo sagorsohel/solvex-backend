@@ -1,5 +1,6 @@
 import { Response } from "express";
 import { AuthenticatedRequest } from "../middleware/auth.js";
+import { checkPeriodLocked } from "./period-closing.controller.js";
 import { db, pool } from "../db/index.js";
 import { activityLogs } from "../db/schema.js";
 
@@ -302,6 +303,15 @@ export const createExpense = async (
       expenseDate && /^\d{4}-\d{2}-\d{2}$/.test(String(expenseDate))
         ? String(expenseDate)
         : new Date().toISOString().slice(0, 10);
+
+    const lock = await checkPeriodLocked(cleanDate);
+    if (lock.locked) {
+      res.status(423).json({
+        success: false,
+        message: `Accounting period ${lock.label} is closed and locked. Unlock it from Dividend & Closing to add expenses in this period.`,
+      });
+      return;
+    }
 
     const cleanCategory = String(category || "General").trim() || "General";
     const cleanCurrency = (ALLOWED_CURRENCIES as readonly string[]).includes(currency)

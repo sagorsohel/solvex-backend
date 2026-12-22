@@ -122,7 +122,9 @@ const mapRow = (row: any, runningBalance?: number) => ({
   runningBalance: runningBalance !== undefined ? round2(runningBalance) : undefined,
   recordedBy: row.recorded_by ? Number(row.recorded_by) : null,
   recordedByName: row.recorded_by_name || null,
-  isManual: row.source_type !== "shareholder_investment",
+  isManual:
+    row.source_type !== "shareholder_investment" &&
+    row.source_type !== "dividend_payout",
   createdAt: row.created_at,
 });
 
@@ -613,10 +615,10 @@ export const updateBalanceTransaction = async (
     }
 
     const existing = existingRows[0];
-    if (existing.source_type === "shareholder_investment") {
+    if (existing.source_type === "shareholder_investment" || existing.source_type === "dividend_payout") {
       res.status(400).json({
         success: false,
-        message: "Shareholder entries are synced automatically. Please manage them from Shareholders.",
+        message: "Synced shareholder/dividend entries must be managed from their respective page.",
       });
       return;
     }
@@ -746,10 +748,10 @@ export const deleteBalanceTransaction = async (
     }
 
     const existing = existingRows[0];
-    if (existing.source_type === "shareholder_investment") {
+    if (existing.source_type === "shareholder_investment" || existing.source_type === "dividend_payout") {
       res.status(400).json({
         success: false,
-        message: "Shareholder entries are synced automatically. Please remove them from Shareholders.",
+        message: "Synced shareholder/dividend entries must be removed from their respective page.",
       });
       return;
     }
