@@ -3,6 +3,7 @@ import { AuthenticatedRequest } from "../middleware/auth.js";
 import { db, pool } from "../db/index.js";
 import { activityLogs } from "../db/schema.js";
 import { ensureInventoryTable, generateUniqueInventorySku } from "./inventory.controller.js";
+import { ensureServiceProviderTables } from "./service-provider.controller.js";
 
 let tablesInitialized = false;
 
@@ -956,7 +957,7 @@ export const createPurchase = async (
         }
 
         const resolvedSell = sellPrice > 0 ? sellPrice : buyPrice;
-        // New inventory items start with stock=0 until the PO is explicitly received into inventory
+        // New inventory items start at stock=0 here and are incremented immediately below upon PO completion
         const [prodRes]: any = await connection.query(
           `INSERT INTO inventory_items
             (title, slug, category, sku, price, purchase_price, selling_price, stock, status, description, image, sister_concern_id, product_category_id, product_sub_category_id, product_tree_category_id, product_brand_id, is_upcoming)
@@ -1000,7 +1001,7 @@ export const createPurchase = async (
         productSku = prod.sku || null;
         productCategory = prod.category || productCategory;
 
-        // Stock is only incremented when this PO is explicitly marked Received in Purchase History
+        // Stock is incremented immediately below when purchase is completed
         if (updateProductPrices) {
           const nextSell =
             sellPrice > 0
@@ -1049,16 +1050,39 @@ export const createPurchase = async (
       });
     }
 
-    // 3. Dynamic extra costs (key-value array)
-    const cleanedExtraCosts: Array<{ key: string; amount: number }> = [];
+    // 3. Dynamic extra costs (key-value array with optional Service Provider link)
+    const cleanedExtraCosts: Array<{
+      key: string;
+      amount: number;
+      serviceProviderId?: number | null;
+      serviceProviderName?: string | null;
+      paidNow?: boolean;
+    }> = [];
     let extraCostTotal = 0;
+    const providerCostsToLog: Array<{
+      providerId: number;
+      key: string;
+      amount: number;
+      paidNow: boolean;
+    }> = [];
+
     if (Array.isArray(extraCosts)) {
       for (const ec of extraCosts) {
         const key = String(ec?.key || "").trim();
         const amt = round2(Math.max(0, Number(ec?.amount) || 0));
         if (key && amt > 0) {
-          cleanedExtraCosts.push({ key, amount: amt });
+          const spId = ec?.serviceProviderId ? Number(ec.serviceProviderId) : null;
+          const spName = ec?.serviceProviderName ? String(ec.serviceProviderName).trim() : null;
+          const paidNow = Boolean(ec?.paidNow);
+          cleanedExtraCosts.push({
+            key,
+            amount: amt,
+            ...(spId && Number.isFinite(spId) ? { serviceProviderId: spId, serviceProviderName: spName, paidNow } : {}),
+          });
           extraCostTotal = round2(extraCostTotal + amt);
+          if (spId && Number.isFinite(spId)) {
+            providerCostsToLog.push({ providerId: spId, key, amount: amt, paidNow });
+          }
         }
       }
     }
@@ -1102,8 +1126,8 @@ export const createPurchase = async (
         (invoice_no, supplier_ref_no, supplier_id, supplier_code, supplier_name, supplier_company, supplier_phone, supplier_email, supplier_address,
          purchase_date, items_gross_total, line_discount_total, extra_costs, extra_cost_total,
          purchase_discount_type, purchase_discount_value, purchase_discount_amount,
-         net_total, paid_amount, due_amount, payment_method, payment_status, receive_status, notes, created_by, created_by_name)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+         net_total, paid_amount, due_amount, payment_method, payment_status, receive_status, received_at, received_by, received_by_name, notes, created_by, created_by_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', NOW(), ?, ?, ?, ?, ?)`,
       [
         invoiceNo,
         supplierRefNo ? String(supplierRefNo).trim() : null,
@@ -1127,6 +1151,8 @@ export const createPurchase = async (
         dueAmount.toFixed(2),
         cleanMethod,
         paymentStatus,
+        req.user?.id || null,
+        req.user?.name || "Admin",
         notes ? String(notes).trim() : null,
         req.user?.id || null,
         req.user?.name || "Admin",
@@ -1157,6 +1183,14 @@ export const createPurchase = async (
           item.lineTotal.toFixed(2),
         ]
       );
+
+      // Immediately add purchased quantity into Accounting Inventory stock
+      if (item.productId && item.quantity > 0) {
+        await connection.query(
+          "UPDATE inventory_items SET stock = stock + ?, is_upcoming = 0 WHERE id = ?",
+          [item.quantity, Number(item.productId)]
+        );
+      }
     }
 
     // 5. Log initial payment in supplier_payments for complete history tracking
@@ -1178,6 +1212,102 @@ export const createPurchase = async (
           req.user?.name || "Admin",
         ]
       );
+    }
+
+    // 6. Auto-log linked extra costs into Service Providers ledger (if any selected)
+    if (providerCostsToLog.length > 0) {
+      await ensureServiceProviderTables();
+      const mapSpPaymentMethod = (pm: string) => {
+        if (pm === "bank_transfer") return "bank";
+        if (pm === "mobile_banking") return "bkash";
+        if (pm === "check") return "cheque";
+        if (pm === "card") return "bank";
+        return ["cash", "bank", "bkash", "nagad", "rocket", "cheque", "other"].includes(pm)
+          ? pm
+          : "cash";
+      };
+      const spMethod = mapSpPaymentMethod(cleanMethod);
+      const affectedProviderIds = new Set<number>();
+
+      for (const item of providerCostsToLog) {
+        const [pRows]: any = await connection.query(
+          "SELECT id, name FROM service_providers WHERE id = ? LIMIT 1",
+          [item.providerId]
+        );
+        if (!pRows || pRows.length === 0) continue;
+
+        await connection.query(
+          `INSERT INTO service_provider_logs
+            (provider_id, service_date, purchase_id, reference_no, service_label, amount, notes, recorded_by, recorded_by_name)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            item.providerId,
+            cleanDate,
+            purchaseId,
+            invoiceNo,
+            item.key,
+            item.amount.toFixed(2),
+            `From Purchase PO #${invoiceNo}`,
+            req.user?.id || null,
+            req.user?.name || "Admin",
+          ]
+        );
+
+        if (item.paidNow) {
+          const year = new Date().getFullYear();
+          const [lastPay]: any = await connection.query(
+            "SELECT receipt_no FROM service_provider_payments WHERE receipt_no LIKE ? ORDER BY id DESC LIMIT 1",
+            [`SPP-${year}-%`]
+          );
+          let seq = 1;
+          if (lastPay?.[0]?.receipt_no) {
+            const parts = String(lastPay[0].receipt_no).split("-");
+            const n = parseInt(parts[parts.length - 1], 10);
+            if (Number.isFinite(n) && n > 0) seq = n + 1;
+          }
+          const receiptNo = `SPP-${year}-${String(seq).padStart(4, "0")}-${Math.random()
+            .toString(36)
+            .slice(2, 4)
+            .toUpperCase()}`;
+
+          await connection.query(
+            `INSERT INTO service_provider_payments
+              (receipt_no, provider_id, payment_date, amount, payment_method, reference_no, notes, recorded_by, recorded_by_name)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              receiptNo,
+              item.providerId,
+              cleanDate,
+              item.amount.toFixed(2),
+              spMethod,
+              invoiceNo,
+              `Paid with Purchase PO #${invoiceNo} (${item.key})`,
+              req.user?.id || null,
+              req.user?.name || "Admin",
+            ]
+          );
+        }
+
+        affectedProviderIds.add(item.providerId);
+      }
+
+      for (const pid of affectedProviderIds) {
+        const [billRows]: any = await connection.query(
+          "SELECT COALESCE(SUM(amount), 0) AS totalBilled FROM service_provider_logs WHERE provider_id = ?",
+          [pid]
+        );
+        const [payRows]: any = await connection.query(
+          "SELECT COALESCE(SUM(amount), 0) AS totalPaid FROM service_provider_payments WHERE provider_id = ?",
+          [pid]
+        );
+        const totalBilled = round2(Number(billRows?.[0]?.totalBilled) || 0);
+        const totalPaid = round2(Number(payRows?.[0]?.totalPaid) || 0);
+        const totalDue = round2(Math.max(0, totalBilled - totalPaid));
+        await connection.query(
+          "UPDATE service_providers SET total_billed = ?, total_paid = ?, total_due = ? WHERE id = ?",
+          [totalBilled.toFixed(2), totalPaid.toFixed(2), totalDue.toFixed(2), pid]
+        );
+      }
     }
 
     await connection.commit();
@@ -1664,6 +1794,44 @@ export const deletePurchase = async (
         }
       }
     }
+
+    // Remove any linked Service Provider logs & auto-payments created from this PO
+    let affectedSpIds: number[] = [];
+    try {
+      await ensureServiceProviderTables();
+      const [spLogRows]: any = await connection.query(
+        "SELECT DISTINCT provider_id FROM service_provider_logs WHERE purchase_id = ?",
+        [id]
+      );
+      affectedSpIds = (spLogRows || []).map((r: any) => Number(r.provider_id));
+      if (affectedSpIds.length > 0) {
+        await connection.query(
+          "DELETE FROM service_provider_logs WHERE purchase_id = ?",
+          [id]
+        );
+        await connection.query(
+          "DELETE FROM service_provider_payments WHERE reference_no = ? AND notes LIKE ?",
+          [poRows[0].invoice_no, `Paid with Purchase PO #${poRows[0].invoice_no}%`]
+        );
+        for (const pid of affectedSpIds) {
+          const [billRows]: any = await connection.query(
+            "SELECT COALESCE(SUM(amount), 0) AS totalBilled FROM service_provider_logs WHERE provider_id = ?",
+            [pid]
+          );
+          const [payRows]: any = await connection.query(
+            "SELECT COALESCE(SUM(amount), 0) AS totalPaid FROM service_provider_payments WHERE provider_id = ?",
+            [pid]
+          );
+          const totalBilled = round2(Number(billRows?.[0]?.totalBilled) || 0);
+          const totalPaid = round2(Number(payRows?.[0]?.totalPaid) || 0);
+          const totalDue = round2(Math.max(0, totalBilled - totalPaid));
+          await connection.query(
+            "UPDATE service_providers SET total_billed = ?, total_paid = ?, total_due = ? WHERE id = ?",
+            [totalBilled.toFixed(2), totalPaid.toFixed(2), totalDue.toFixed(2), pid]
+          );
+        }
+      }
+    } catch (_) {}
 
     await connection.query("DELETE FROM supplier_payments WHERE purchase_id = ?", [id]);
     await connection.query("DELETE FROM purchase_items WHERE purchase_id = ?", [id]);
