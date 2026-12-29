@@ -353,7 +353,18 @@ const parseEnvSuperAdmins = (): SuperAdminSeedEntry[] => {
     }
   }
 
-  // 2. Single accounting superadmin env (backward-compatible)
+  // 2. Main website management admin env (ADMIN_EMAIL / ADMIN_PASSWORD)
+  const mainAdminEmail = process.env.ADMIN_EMAIL;
+  const mainAdminPassword = process.env.ADMIN_PASSWORD;
+  if (mainAdminEmail && mainAdminPassword) {
+    pushEntry(
+      mainAdminEmail,
+      mainAdminPassword,
+      process.env.ADMIN_NAME || "Super Admin"
+    );
+  }
+
+  // 3. Single accounting superadmin env (backward-compatible)
   const singleEmail = process.env.ACCOUNTING_SUPER_ADMIN_EMAIL;
   const singlePassword = process.env.ACCOUNTING_SUPER_ADMIN_PASSWORD;
   if (singleEmail && singlePassword) {

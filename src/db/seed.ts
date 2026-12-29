@@ -1,7 +1,11 @@
+import * as dotenv from "dotenv";
 import bcrypt from "bcryptjs";
 import { db, testDbConnection, pool } from "./index.js";
 import { users, products, inquiries, activityLogs, boardMembers, aboutPageSettings } from "./schema.js";
 import { eq } from "drizzle-orm";
+import { getFullPermissions } from "../controllers/user.controller.js";
+
+dotenv.config();
 
 async function runSeed() {
   console.log("🌱 Starting MySQL Database Seeding for Solvex Global Ltd...");
@@ -13,74 +17,42 @@ async function runSeed() {
   }
 
   try {
-    // 1. Seed Admin & Team Users
-    const adminEmail = "admin@solvexgloballtd.com";
-    const existingAdmin = await db.select().from(users).where(eq(users.email, adminEmail)).limit(1);
+    // 1. Seed Website Management Admin from .env (no hardcoded passwords or demo team users)
+    const adminEmail = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+    const adminPassword = (process.env.ADMIN_PASSWORD || "").trim();
+    const adminName = (process.env.ADMIN_NAME || "Super Admin").trim();
 
-    const hashedAdminPassword = await bcrypt.hash("12345678", 10);
+    if (!adminEmail || !adminPassword) {
+      console.error("❌ ADMIN_EMAIL and ADMIN_PASSWORD must be set in backend/.env before seeding.");
+      process.exit(1);
+    }
+
+    const existingAdmin = await db.select().from(users).where(eq(users.email, adminEmail)).limit(1);
+    const hashedAdminPassword = await bcrypt.hash(adminPassword, 10);
+    const fullPermissions = getFullPermissions();
 
     if (existingAdmin.length > 0) {
       await db
         .update(users)
         .set({
           password: hashedAdminPassword,
-          name: "Super Admin",
-          role: "admin",
+          name: adminName,
+          role: "super_admin",
           status: "active",
+          permissions: fullPermissions,
         })
         .where(eq(users.email, adminEmail));
-      console.log(`🔄 Updated admin user: ${adminEmail} (password: 12345678)`);
+      console.log(`🔄 Updated admin user: ${adminEmail}`);
     } else {
       await db.insert(users).values({
-        name: "Super Admin",
+        name: adminName,
         email: adminEmail,
         password: hashedAdminPassword,
-        role: "admin",
+        role: "super_admin",
         status: "active",
-        avatar: "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80",
+        permissions: fullPermissions,
       });
-      console.log(`✅ Created admin user: ${adminEmail} (password: 12345678)`);
-    }
-
-    // Additional team users
-    const teamUsers = [
-      {
-        name: "Rajibul Islam",
-        email: "rajibul.islam@solvexgloballtd.com",
-        role: "admin" as const,
-        status: "active" as const,
-        avatar: "https://backend.solvexgloballtd.com/storage/homepage/about/ceo.png",
-      },
-      {
-        name: "Sarah Jenkins",
-        email: "sarah.jenkins@solvexgloballtd.com",
-        role: "editor" as const,
-        status: "active" as const,
-        avatar: "https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150&auto=format&fit=crop&q=80",
-      },
-      {
-        name: "Michael Chen",
-        email: "michael.chen@solvexgloballtd.com",
-        role: "viewer" as const,
-        status: "active" as const,
-        avatar: "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80",
-      },
-    ];
-
-    for (const u of teamUsers) {
-      const exists = await db.select().from(users).where(eq(users.email, u.email)).limit(1);
-      if (exists.length === 0) {
-        const pass = await bcrypt.hash("12345678", 10);
-        await db.insert(users).values({
-          name: u.name,
-          email: u.email,
-          password: pass,
-          role: u.role,
-          status: u.status,
-          avatar: u.avatar,
-        });
-        console.log(`✅ Created team user: ${u.email}`);
-      }
+      console.log(`✅ Created admin user: ${adminEmail}`);
     }
 
     // 2. Seed Real Solvex Products / Services
