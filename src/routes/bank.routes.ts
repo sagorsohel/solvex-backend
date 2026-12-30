@@ -9,8 +9,10 @@ import {
   getAllLoans,
   getAllRepayments,
   createLoan,
+  updateLoan,
   deleteLoan,
   recordLoanRepayment,
+  updateLoanRepayment,
   deleteLoanRepayment,
 } from "../controllers/bank.controller.js";
 
@@ -21,7 +23,9 @@ router.use(verifyToken);
 router.get("/loans/all", requirePermission("banks", "view"), getAllLoans);
 router.get("/repayments/all", requirePermission("banks", "view"), getAllRepayments);
 router.post("/loans/:loanId/repayments", requirePermission("banks", "create"), recordLoanRepayment);
+router.put("/loans/:loanId", requirePermission("banks", "edit"), updateLoan);
 router.delete("/loans/:loanId", requirePermission("banks", "delete"), deleteLoan);
+router.put("/repayments/:repaymentId", requirePermission("banks", "edit"), updateLoanRepayment);
 router.delete("/repayments/:repaymentId", requirePermission("banks", "delete"), deleteLoanRepayment);
 
 // Bank CRUD

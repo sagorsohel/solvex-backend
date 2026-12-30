@@ -69,8 +69,15 @@ export const ensureBankTables = async (): Promise<void> => {
         loan_type ENUM('term_loan', 'cc_loan', 'overdraft', 'working_capital', 'lc_loan', 'other') NOT NULL DEFAULT 'term_loan',
         principal_amount DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
         interest_rate DECIMAL(6, 2) NOT NULL DEFAULT 0.00,
+        interest_period ENUM('monthly', 'yearly') NOT NULL DEFAULT 'yearly',
+        interest_method ENUM('reducing', 'flat') NOT NULL DEFAULT 'reducing',
+        late_fee_rate DECIMAL(6, 2) NOT NULL DEFAULT 0.00,
         interest_amount DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+        estimated_emi DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
         total_payable DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+        principal_paid DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+        interest_paid DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+        remaining_principal DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
         paid_amount DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
         due_amount DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
         start_date VARCHAR(20) NOT NULL,
@@ -114,6 +121,37 @@ export const ensureBankTables = async (): Promise<void> => {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
 
+    // Safe additive migrations for pre-existing bank_loans tables (BD Bank reducing balance rules)
+    const dbName = process.env.DB_NAME || "solvex_db";
+    const [blCols]: any = await pool.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'bank_loans'`,
+      [dbName]
+    );
+    const blColSet = new Set((blCols || []).map((c: any) => String(c.COLUMN_NAME).toLowerCase()));
+    const addBlCol = async (col: string, def: string) => {
+      if (blColSet.has(col.toLowerCase())) return;
+      try {
+        await pool.query(`ALTER TABLE bank_loans ADD COLUMN \`${col}\` ${def}`);
+        console.log(`[DB Migration] Added column bank_loans.${col}`);
+      } catch (e: any) {
+        console.warn(`Could not add bank_loans.${col}:`, e?.message);
+      }
+    };
+    await addBlCol("interest_period", "ENUM('monthly', 'yearly') NOT NULL DEFAULT 'yearly' AFTER interest_rate");
+    await addBlCol("interest_method", "ENUM('reducing', 'flat') NOT NULL DEFAULT 'reducing' AFTER interest_period");
+    await addBlCol("late_fee_rate", "DECIMAL(6, 2) NOT NULL DEFAULT 0.00 AFTER interest_method");
+    await addBlCol("estimated_emi", "DECIMAL(14, 2) NOT NULL DEFAULT 0.00 AFTER interest_amount");
+    await addBlCol("principal_paid", "DECIMAL(14, 2) NOT NULL DEFAULT 0.00 AFTER total_payable");
+    await addBlCol("interest_paid", "DECIMAL(14, 2) NOT NULL DEFAULT 0.00 AFTER principal_paid");
+    await addBlCol("remaining_principal", "DECIMAL(14, 2) NOT NULL DEFAULT 0.00 AFTER interest_paid");
+
+    // Safe backfill for legacy loans where remaining_principal was never set
+    await pool.query(`
+      UPDATE bank_loans
+      SET remaining_principal = GREATEST(0, principal_amount - principal_paid)
+      WHERE remaining_principal = 0 AND status <> 'settled' AND principal_amount > principal_paid
+    `);
+
     tablesInitialized = true;
   } catch (err: any) {
     console.error("ensureBankTables Error:", err?.message || err);
@@ -149,32 +187,120 @@ const generateSeqCode = async (
   return candidate;
 };
 
+const computeLoanScheduleTotals = (
+  principal: number,
+  ratePct: number,
+  interestPeriod: "monthly" | "yearly",
+  interestMethod: "reducing" | "flat",
+  months: number
+) => {
+  const n = Math.max(1, Math.floor(months || 12));
+  const rMonth =
+    interestPeriod === "monthly" ? ratePct / 100 : ratePct / 100 / 12;
+
+  if (rMonth <= 0 || principal <= 0) {
+    return {
+      estimatedEmi: round2(principal / n),
+      totalInterest: 0,
+      totalPayable: round2(principal),
+    };
+  }
+
+  if (interestMethod === "flat") {
+    const totalInterest = round2(principal * rMonth * n);
+    const totalPayable = round2(principal + totalInterest);
+    return {
+      estimatedEmi: round2(totalPayable / n),
+      totalInterest,
+      totalPayable,
+    };
+  }
+
+  // Standard Bangladesh Bank reducing-balance EMI formula
+  const factor = Math.pow(1 + rMonth, n);
+  const emi = (principal * rMonth * factor) / (factor - 1);
+  let bal = principal;
+  let totalInt = 0;
+  for (let i = 1; i <= n; i++) {
+    const mInt = bal * rMonth;
+    totalInt += mInt;
+    const mPrin = i === n ? bal : emi - mInt;
+    bal = Math.max(0, bal - mPrin);
+  }
+  const totalInterest = round2(totalInt);
+  return {
+    estimatedEmi: round2(emi),
+    totalInterest,
+    totalPayable: round2(principal + totalInterest),
+  };
+};
+
+const computeMonthsElapsed = (fromDateStr?: string | null): number => {
+  if (!fromDateStr) return 0;
+  const from = new Date(fromDateStr.includes("T") ? fromDateStr : `${fromDateStr}T00:00:00`);
+  if (Number.isNaN(from.getTime())) return 0;
+  const now = new Date();
+  const months =
+    (now.getFullYear() - from.getFullYear()) * 12 +
+    (now.getMonth() - from.getMonth());
+  const dayAdj = now.getDate() > from.getDate() ? 1 : 0;
+  return Math.max(0, months + (months === 0 && dayAdj === 0 ? 0 : 0));
+};
+
 const recalculateLoanTotals = async (
   executor: { query: (sql: string, params?: any[]) => Promise<any> },
   loanId: number
 ) => {
   const [loanRows]: any = await executor.query(
-    "SELECT total_payable FROM bank_loans WHERE id = ? LIMIT 1",
+    "SELECT principal_amount, interest_amount, total_payable, interest_method FROM bank_loans WHERE id = ? LIMIT 1",
     [loanId]
   );
+  const principalAmount = round2(Number(loanRows?.[0]?.principal_amount) || 0);
   const totalPayable = round2(Number(loanRows?.[0]?.total_payable) || 0);
+  const method = loanRows?.[0]?.interest_method === "flat" ? "flat" : "reducing";
 
   const [sumRows]: any = await executor.query(
-    "SELECT COALESCE(SUM(total_paid), 0) AS paid FROM bank_loan_repayments WHERE loan_id = ?",
+    `SELECT
+      COALESCE(SUM(total_paid), 0) AS paid,
+      COALESCE(SUM(principal_paid), 0) AS pPaid,
+      COALESCE(SUM(interest_paid), 0) AS iPaid
+     FROM bank_loan_repayments WHERE loan_id = ?`,
     [loanId]
   );
   const paid = round2(Number(sumRows?.[0]?.paid) || 0);
-  const due = round2(Math.max(0, totalPayable - paid));
+  const pPaid = round2(Number(sumRows?.[0]?.pPaid) || 0);
+  const iPaid = round2(Number(sumRows?.[0]?.iPaid) || 0);
+  const remainingPrincipal = round2(Math.max(0, principalAmount - pPaid));
+
+  // On reducing balance loans, once remaining principal reaches 0 the loan is settled!
+  const due =
+    method === "reducing"
+      ? remainingPrincipal <= 0.005
+        ? 0
+        : round2(Math.max(0, totalPayable - paid, remainingPrincipal))
+      : round2(Math.max(0, totalPayable - paid));
 
   let status: "active" | "partial" | "settled" = "active";
-  if (due <= 0) status = "settled";
+  if (remainingPrincipal <= 0.005 && method === "reducing") status = "settled";
+  else if (due <= 0) status = "settled";
   else if (paid > 0) status = "partial";
 
   await executor.query(
-    "UPDATE bank_loans SET paid_amount = ?, due_amount = ?, status = ? WHERE id = ?",
-    [paid.toFixed(2), due.toFixed(2), status, loanId]
+    `UPDATE bank_loans
+     SET principal_paid = ?, interest_paid = ?, remaining_principal = ?,
+         paid_amount = ?, due_amount = ?, status = ?
+     WHERE id = ?`,
+    [
+      pPaid.toFixed(2),
+      iPaid.toFixed(2),
+      remainingPrincipal.toFixed(2),
+      paid.toFixed(2),
+      due.toFixed(2),
+      status,
+      loanId,
+    ]
   );
-  return { paid, due, status };
+  return { paid, due, principalPaid: pPaid, interestPaid: iPaid, remainingPrincipal, status };
 };
 
 const normalizeBank = (row: any) => ({
@@ -204,29 +330,94 @@ const normalizeBank = (row: any) => ({
   updatedAt: row.updated_at,
 });
 
-const normalizeLoan = (row: any) => ({
-  id: Number(row.id),
-  loanNo: row.loan_no,
-  bankId: Number(row.bank_id),
-  bankName: row.bank_name || undefined,
-  bankCode: row.bank_code || undefined,
-  loanType: row.loan_type || "term_loan",
-  principalAmount: Number(row.principal_amount) || 0,
-  interestRate: Number(row.interest_rate) || 0,
-  interestAmount: Number(row.interest_amount) || 0,
-  totalPayable: Number(row.total_payable) || 0,
-  paidAmount: Number(row.paid_amount) || 0,
-  dueAmount: Number(row.due_amount) || 0,
-  startDate: row.start_date,
-  dueDate: row.due_date || null,
-  installmentsCount: row.installments_count ? Number(row.installments_count) : null,
-  status: row.status || "active",
-  referenceNo: row.reference_no || null,
-  notes: row.notes || null,
-  repaymentsCount: Number(row.repayments_count) || 0,
-  createdBy: row.created_by_name || null,
-  createdAt: row.created_at,
-});
+const normalizeLoan = (row: any) => {
+  const principalAmount = Number(row.principal_amount) || 0;
+  const interestRate = Number(row.interest_rate) || 0;
+  const interestPeriod: "monthly" | "yearly" =
+    row.interest_period === "monthly" ? "monthly" : "yearly";
+  const interestMethod: "reducing" | "flat" =
+    row.interest_method === "flat" ? "flat" : "reducing";
+  const lateFeeRate = Number(row.late_fee_rate) || 0;
+  const principalPaid = Number(row.principal_paid) || 0;
+  const interestPaid = Number(row.interest_paid) || 0;
+  const remainingPrincipal =
+    row.status === "settled"
+      ? 0
+      : row.remaining_principal !== undefined && row.remaining_principal !== null
+      ? Math.max(0, Number(row.remaining_principal))
+      : Math.max(0, round2(principalAmount - principalPaid));
+
+  const monthlyRate =
+    interestPeriod === "monthly" ? interestRate / 100 : interestRate / 100 / 12;
+
+  // Interest for the next single month on the actual remaining principal (BD Bank reducing balance rule!)
+  const nextPeriodInterest =
+    row.status === "settled" || remainingPrincipal <= 0
+      ? 0
+      : interestMethod === "reducing"
+      ? round2(remainingPrincipal * monthlyRate)
+      : round2(principalAmount * monthlyRate);
+
+  // Overdue calculation if today > dueDate and loan is still open
+  let isOverdue = false;
+  let overdueMonths = 0;
+  let overduePenalty = 0;
+  if (row.status !== "settled" && row.due_date && remainingPrincipal > 0) {
+    const dueD = new Date(`${row.due_date}T00:00:00`);
+    const now = new Date();
+    if (!Number.isNaN(dueD.getTime()) && now.getTime() > dueD.getTime()) {
+      isOverdue = true;
+      const daysOver = Math.floor((now.getTime() - dueD.getTime()) / (1000 * 60 * 60 * 24));
+      overdueMonths = Math.max(1, Math.ceil(daysOver / 30));
+      if (lateFeeRate > 0) {
+        overduePenalty = round2(remainingPrincipal * (lateFeeRate / 100) * overdueMonths);
+      }
+    }
+  }
+
+  const monthsSinceStart = computeMonthsElapsed(row.start_date);
+  const dueAmount = Number(row.due_amount) || 0;
+  // Live balance grows automatically when overdue penalty applies!
+  const effectiveDueAmount =
+    row.status === "settled" ? 0 : round2(Math.max(dueAmount, remainingPrincipal) + overduePenalty);
+
+  return {
+    id: Number(row.id),
+    loanNo: row.loan_no,
+    bankId: Number(row.bank_id),
+    bankName: row.bank_name || undefined,
+    bankCode: row.bank_code || undefined,
+    loanType: row.loan_type || "term_loan",
+    principalAmount,
+    interestRate,
+    interestPeriod,
+    interestMethod,
+    lateFeeRate,
+    interestAmount: Number(row.interest_amount) || 0,
+    estimatedEmi: Number(row.estimated_emi) || 0,
+    totalPayable: Number(row.total_payable) || 0,
+    principalPaid,
+    interestPaid,
+    remainingPrincipal,
+    nextPeriodInterest,
+    isOverdue,
+    overdueMonths,
+    overduePenalty,
+    monthsSinceStart,
+    effectiveDueAmount,
+    paidAmount: Number(row.paid_amount) || 0,
+    dueAmount,
+    startDate: row.start_date,
+    dueDate: row.due_date || null,
+    installmentsCount: row.installments_count ? Number(row.installments_count) : null,
+    status: row.status || "active",
+    referenceNo: row.reference_no || null,
+    notes: row.notes || null,
+    repaymentsCount: Number(row.repayments_count) || 0,
+    createdBy: row.created_by_name || null,
+    createdAt: row.created_at,
+  };
+};
 
 const normalizeRepayment = (row: any) => ({
   id: Number(row.id),
@@ -758,11 +949,35 @@ export const createLoan = async (
     }
 
     const interestRate = round2(Math.max(0, Number(body.interestRate) || 0));
+    const interestPeriod: "monthly" | "yearly" =
+      body.interestPeriod === "monthly" ? "monthly" : "yearly";
+    const interestMethod: "reducing" | "flat" =
+      body.interestMethod === "flat" ? "flat" : "reducing";
+    const lateFeeRate = round2(Math.max(0, Number(body.lateFeeRate) || 0));
+    const installmentsCount = body.installmentsCount
+      ? Math.max(1, Math.floor(Number(body.installmentsCount)))
+      : 12;
+
+    const autoCalc = computeLoanScheduleTotals(
+      principalAmount,
+      interestRate,
+      interestPeriod,
+      interestMethod,
+      installmentsCount
+    );
+
+    // Fully overridable: if user types a custom Interest Amount or EMI, honor it!
     const interestAmount =
-      body.interestAmount !== undefined && body.interestAmount !== ""
+      body.interestAmount !== undefined && body.interestAmount !== "" && body.interestAmount !== null
         ? round2(Math.max(0, Number(body.interestAmount) || 0))
-        : round2((principalAmount * interestRate) / 100);
+        : autoCalc.totalInterest;
     const totalPayable = round2(principalAmount + interestAmount);
+    const estimatedEmi =
+      body.estimatedEmi !== undefined && body.estimatedEmi !== "" && body.estimatedEmi !== null
+        ? round2(Math.max(0, Number(body.estimatedEmi) || 0))
+        : body.interestAmount !== undefined && body.interestAmount !== ""
+        ? round2(totalPayable / installmentsCount)
+        : autoCalc.estimatedEmi;
 
     const rawType = String(body.loanType || "term_loan");
     const loanType = (ALLOWED_LOAN_TYPES as readonly string[]).includes(rawType)
@@ -773,10 +988,20 @@ export const createLoan = async (
       body.startDate && /^\d{4}-\d{2}-\d{2}$/.test(String(body.startDate))
         ? String(body.startDate)
         : todayIso();
-    const dueDate =
+
+    let dueDate: string | null =
       body.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(String(body.dueDate))
         ? String(body.dueDate)
         : null;
+    if (!dueDate && installmentsCount > 0) {
+      const sd = new Date(`${startDate}T00:00:00`);
+      if (!Number.isNaN(sd.getTime())) {
+        sd.setMonth(sd.getMonth() + installmentsCount);
+        dueDate = `${sd.getFullYear()}-${String(sd.getMonth() + 1).padStart(2, "0")}-${String(
+          sd.getDate()
+        ).padStart(2, "0")}`;
+      }
+    }
 
     await connection.beginTransaction();
 
@@ -795,22 +1020,30 @@ export const createLoan = async (
 
     const [result]: any = await connection.query(
       `INSERT INTO bank_loans (
-        loan_no, bank_id, loan_type, principal_amount, interest_rate, interest_amount,
-        total_payable, paid_amount, due_amount, start_date, due_date,
+        loan_no, bank_id, loan_type, principal_amount, interest_rate,
+        interest_period, interest_method, late_fee_rate,
+        interest_amount, estimated_emi, total_payable,
+        principal_paid, interest_paid, remaining_principal,
+        paid_amount, due_amount, start_date, due_date,
         installments_count, status, reference_no, notes, created_by, created_by_name
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 0, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
       [
         loanNo,
         bankId,
         loanType,
         principalAmount.toFixed(2),
         interestRate.toFixed(2),
+        interestPeriod,
+        interestMethod,
+        lateFeeRate.toFixed(2),
         interestAmount.toFixed(2),
+        estimatedEmi.toFixed(2),
         totalPayable.toFixed(2),
+        principalAmount.toFixed(2),
         totalPayable.toFixed(2),
         startDate,
         dueDate,
-        body.installmentsCount ? Math.max(1, Math.floor(Number(body.installmentsCount))) : null,
+        installmentsCount,
         body.referenceNo ? String(body.referenceNo).trim() : null,
         body.notes ? String(body.notes).trim() : null,
         req.user?.id || null,
@@ -836,6 +1069,148 @@ export const createLoan = async (
     res.status(500).json({
       success: false,
       message: "Failed to record bank loan",
+      error: error.message,
+    });
+  } finally {
+    connection.release();
+  }
+};
+
+export const updateLoan = async (
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> => {
+  await ensureBankTables();
+  const connection = await pool.getConnection();
+  try {
+    const loanId = Number(req.params.loanId);
+    if (!Number.isFinite(loanId)) {
+      res.status(400).json({ success: false, message: "Invalid loan ID" });
+      return;
+    }
+
+    const body = req.body || {};
+    const principalAmount = round2(Math.max(0, Number(body.principalAmount) || 0));
+    if (principalAmount <= 0) {
+      res.status(400).json({
+        success: false,
+        message: "Loan principal amount must be greater than 0.",
+      });
+      return;
+    }
+
+    await connection.beginTransaction();
+
+    const [existingRows]: any = await connection.query(
+      "SELECT * FROM bank_loans WHERE id = ? FOR UPDATE",
+      [loanId]
+    );
+    if (!existingRows || existingRows.length === 0) {
+      await connection.rollback();
+      res.status(404).json({ success: false, message: "Loan not found." });
+      return;
+    }
+    const existing = existingRows[0];
+
+    const interestRate = round2(Math.max(0, Number(body.interestRate) || 0));
+    const interestPeriod: "monthly" | "yearly" =
+      body.interestPeriod === "monthly" ? "monthly" : "yearly";
+    const interestMethod: "reducing" | "flat" =
+      body.interestMethod === "flat" ? "flat" : "reducing";
+    const lateFeeRate = round2(Math.max(0, Number(body.lateFeeRate) || 0));
+    const installmentsCount = body.installmentsCount
+      ? Math.max(1, Math.floor(Number(body.installmentsCount)))
+      : Number(existing.installments_count) || 12;
+
+    const autoCalc = computeLoanScheduleTotals(
+      principalAmount,
+      interestRate,
+      interestPeriod,
+      interestMethod,
+      installmentsCount
+    );
+
+    const interestAmount =
+      body.interestAmount !== undefined && body.interestAmount !== "" && body.interestAmount !== null
+        ? round2(Math.max(0, Number(body.interestAmount) || 0))
+        : autoCalc.totalInterest;
+    const totalPayable = round2(principalAmount + interestAmount);
+    const estimatedEmi =
+      body.estimatedEmi !== undefined && body.estimatedEmi !== "" && body.estimatedEmi !== null
+        ? round2(Math.max(0, Number(body.estimatedEmi) || 0))
+        : body.interestAmount !== undefined && body.interestAmount !== ""
+        ? round2(totalPayable / installmentsCount)
+        : autoCalc.estimatedEmi;
+
+    const rawType = String(body.loanType || existing.loan_type || "term_loan");
+    const loanType = (ALLOWED_LOAN_TYPES as readonly string[]).includes(rawType)
+      ? rawType
+      : "term_loan";
+
+    const startDate =
+      body.startDate && /^\d{4}-\d{2}-\d{2}$/.test(String(body.startDate))
+        ? String(body.startDate)
+        : String(existing.start_date).slice(0, 10);
+
+    const dueDate: string | null =
+      body.dueDate === "" || body.dueDate === null
+        ? null
+        : body.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(String(body.dueDate))
+        ? String(body.dueDate)
+        : existing.due_date
+        ? String(existing.due_date).slice(0, 10)
+        : null;
+
+    await connection.query(
+      `UPDATE bank_loans
+       SET loan_type = ?, principal_amount = ?, interest_rate = ?,
+           interest_period = ?, interest_method = ?, late_fee_rate = ?,
+           interest_amount = ?, estimated_emi = ?, total_payable = ?,
+           start_date = ?, due_date = ?, installments_count = ?,
+           reference_no = ?, notes = ?
+       WHERE id = ?`,
+      [
+        loanType,
+        principalAmount.toFixed(2),
+        interestRate.toFixed(2),
+        interestPeriod,
+        interestMethod,
+        lateFeeRate.toFixed(2),
+        interestAmount.toFixed(2),
+        estimatedEmi.toFixed(2),
+        totalPayable.toFixed(2),
+        startDate,
+        dueDate,
+        installmentsCount,
+        body.referenceNo !== undefined ? (String(body.referenceNo || "").trim() || null) : existing.reference_no,
+        body.notes !== undefined ? (String(body.notes || "").trim() || null) : existing.notes,
+        loanId,
+      ]
+    );
+
+    const totals = await recalculateLoanTotals(connection, loanId);
+    await connection.commit();
+
+    const [updated]: any = await pool.query(
+      `SELECT bl.*, b.bank_name, b.bank_code,
+              (SELECT COUNT(*) FROM bank_loan_repayments r WHERE r.loan_id = bl.id) AS repayments_count
+       FROM bank_loans bl INNER JOIN banks b ON b.id = bl.bank_id
+       WHERE bl.id = ? LIMIT 1`,
+      [loanId]
+    );
+
+    res.json({
+      success: true,
+      message: `Loan #${existing.loan_no} updated and balance recalculated.`,
+      data: normalizeLoan(updated[0]),
+      totals,
+    });
+  } catch (error: any) {
+    await connection.rollback();
+    console.error("updateLoan Error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to update bank loan",
       error: error.message,
     });
   } finally {
@@ -980,6 +1355,109 @@ export const recordLoanRepayment = async (
     res.status(500).json({
       success: false,
       message: "Failed to record repayment",
+      error: error.message,
+    });
+  } finally {
+    connection.release();
+  }
+};
+
+export const updateLoanRepayment = async (
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> => {
+  await ensureBankTables();
+  const connection = await pool.getConnection();
+  try {
+    const repaymentId = Number(req.params.repaymentId);
+    if (!Number.isFinite(repaymentId)) {
+      res.status(400).json({ success: false, message: "Invalid repayment ID" });
+      return;
+    }
+
+    const body = req.body || {};
+    const principalPaid = round2(Math.max(0, Number(body.principalPaid) || 0));
+    const interestPaid = round2(Math.max(0, Number(body.interestPaid) || 0));
+    const totalPaid =
+      principalPaid + interestPaid > 0
+        ? round2(principalPaid + interestPaid)
+        : round2(Math.max(0, Number(body.amount) || 0));
+
+    if (totalPaid <= 0) {
+      res.status(400).json({
+        success: false,
+        message: "Repayment amount must be greater than 0.",
+      });
+      return;
+    }
+
+    const finalPrincipal =
+      principalPaid + interestPaid > 0 ? principalPaid : totalPaid;
+
+    await connection.beginTransaction();
+
+    const [rows]: any = await connection.query(
+      "SELECT * FROM bank_loan_repayments WHERE id = ? FOR UPDATE",
+      [repaymentId]
+    );
+    if (!rows || rows.length === 0) {
+      await connection.rollback();
+      res.status(404).json({ success: false, message: "Repayment record not found." });
+      return;
+    }
+    const existing = rows[0];
+    const loanId = Number(existing.loan_id);
+
+    const paymentDate =
+      body.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(String(body.paymentDate))
+        ? String(body.paymentDate)
+        : String(existing.payment_date).slice(0, 10);
+    const rawMethod = String(body.paymentMethod || existing.payment_method || "bank");
+    const method = (ALLOWED_PAYMENT_METHODS as readonly string[]).includes(rawMethod)
+      ? rawMethod
+      : "bank";
+
+    await connection.query(
+      `UPDATE bank_loan_repayments
+       SET payment_date = ?, principal_paid = ?, interest_paid = ?, total_paid = ?,
+           payment_method = ?, reference_no = ?, notes = ?
+       WHERE id = ?`,
+      [
+        paymentDate,
+        finalPrincipal.toFixed(2),
+        interestPaid.toFixed(2),
+        totalPaid.toFixed(2),
+        method,
+        body.referenceNo !== undefined ? (String(body.referenceNo || "").trim() || null) : existing.reference_no,
+        body.notes !== undefined ? (String(body.notes || "").trim() || null) : existing.notes,
+        repaymentId,
+      ]
+    );
+
+    const totals = await recalculateLoanTotals(connection, loanId);
+    await connection.commit();
+
+    const [updated]: any = await pool.query(
+      `SELECT r.*, bl.loan_no, b.bank_name, b.bank_code
+       FROM bank_loan_repayments r
+       INNER JOIN bank_loans bl ON bl.id = r.loan_id
+       INNER JOIN banks b ON b.id = r.bank_id
+       WHERE r.id = ? LIMIT 1`,
+      [repaymentId]
+    );
+
+    res.json({
+      success: true,
+      message: `Repayment #${existing.receipt_no} updated and loan balance recalculated.`,
+      data: normalizeRepayment(updated[0]),
+      totals,
+    });
+  } catch (error: any) {
+    await connection.rollback();
+    console.error("updateLoanRepayment Error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to update repayment",
       error: error.message,
     });
   } finally {
