@@ -44,6 +44,7 @@ import bankRoutes from "./routes/bank.routes.js";
 import balanceRoutes from "./routes/balance.routes.js";
 import financialReportRoutes from "./routes/financial-report.routes.js";
 import periodClosingRoutes from "./routes/period-closing.routes.js";
+import accountingSettingsRoutes from "./routes/accounting-settings.routes.js";
 import { testDbConnection, pool } from "./db/index.js";
 import { ensureProductsColumns } from "./controllers/product.controller.js";
 import { ensureBlogTable } from "./controllers/blog.controller.js";
@@ -165,6 +166,7 @@ app.use("/api/banks", bankRoutes);
 app.use("/api/balance", balanceRoutes);
 app.use("/api/financial-report", financialReportRoutes);
 app.use("/api/profit-distribution", periodClosingRoutes);
+app.use("/api/accounting-settings", accountingSettingsRoutes);
 
 
 // 404 Handler

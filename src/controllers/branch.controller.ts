@@ -26,6 +26,7 @@ export const ensureBranchTables = async (): Promise<void> => {
         email VARCHAR(191) NULL,
         manager_name VARCHAR(150) NULL,
         address TEXT NULL,
+        is_main TINYINT(1) NOT NULL DEFAULT 0,
         status ENUM('active', 'inactive') NOT NULL DEFAULT 'active',
         notes TEXT NULL,
         created_by INT NULL,
@@ -84,8 +85,21 @@ export const ensureBranchTables = async (): Promise<void> => {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
 
-    // Safe migration for pre-existing branch_transfers tables (add source columns & allow NULL branch_id for Main Inventory dest)
+    // Safe migration for pre-existing branches table: add is_main column
     const dbName = process.env.DB_NAME || "solvex_db";
+    const [brCols]: any = await pool.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'branches'`,
+      [dbName]
+    );
+    const brColNames = new Set((brCols || []).map((c: any) => String(c.COLUMN_NAME).toLowerCase()));
+    if (!brColNames.has("is_main")) {
+      try {
+        await pool.query("ALTER TABLE branches ADD COLUMN is_main TINYINT(1) NOT NULL DEFAULT 0 AFTER address");
+        console.log("[DB Migration] Added column branches.is_main");
+      } catch {}
+    }
+
+    // Safe migration for pre-existing branch_transfers tables (add source columns & allow NULL branch_id for Main Inventory dest)
     const [btCols]: any = await pool.query(
       `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'branch_transfers'`,
       [dbName]
@@ -196,6 +210,7 @@ const normalizeBranch = (row: any) => ({
   email: row.email || null,
   managerName: row.manager_name || null,
   address: row.address || null,
+  isMain: Boolean(row.is_main),
   status: row.status === "inactive" ? "inactive" : "active",
   notes: row.notes || null,
   totalItems: Number(row.total_items) || 0,
@@ -300,7 +315,7 @@ export const getBranches = async (
         (SELECT COUNT(*) FROM branch_transfers bt WHERE bt.branch_id = b.id OR bt.from_branch_id = b.id) AS transfers_count
       FROM branches b
       ${whereSql}
-      ORDER BY b.id DESC
+      ORDER BY b.is_main DESC, b.id DESC
       `,
       params
     );
@@ -438,12 +453,17 @@ export const createBranch = async (
     }
 
     const code = await generateBranchCode(pool);
-    const status = body.status === "inactive" ? "inactive" : "active";
+    const status = body.isMain ? "active" : body.status === "inactive" ? "inactive" : "active";
+    const isMain = Boolean(body.isMain);
+
+    if (isMain) {
+      await pool.query("UPDATE branches SET is_main = 0");
+    }
 
     const [result]: any = await pool.query(
       `INSERT INTO branches (
-        branch_code, name, phone, email, manager_name, address, status, notes, created_by, created_by_name
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        branch_code, name, phone, email, manager_name, address, is_main, status, notes, created_by, created_by_name
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         code,
         name,
@@ -451,6 +471,7 @@ export const createBranch = async (
         body.email ? String(body.email).trim() : null,
         body.managerName ? String(body.managerName).trim() : null,
         body.address ? String(body.address).trim() : null,
+        isMain ? 1 : 0,
         status,
         body.notes ? String(body.notes).trim() : null,
         req.user?.id || null,
@@ -510,6 +531,19 @@ export const updateBranch = async (
     const strOrNull = (val: any, fallback: any) =>
       val !== undefined ? (val ? String(val).trim() : null) : fallback;
 
+    const nextIsMain =
+      body.isMain !== undefined ? Boolean(body.isMain) : Boolean(existing.is_main);
+    if (body.isMain === true) {
+      await pool.query("UPDATE branches SET is_main = 0 WHERE id != ?", [id]);
+    }
+    const nextStatus = nextIsMain
+      ? "active"
+      : body.status !== undefined
+      ? body.status === "inactive"
+        ? "inactive"
+        : "active"
+      : existing.status;
+
     await pool.query(
       `UPDATE branches
        SET name = ?,
@@ -517,6 +551,7 @@ export const updateBranch = async (
            email = ?,
            manager_name = ?,
            address = ?,
+           is_main = ?,
            status = ?,
            notes = ?
        WHERE id = ?`,
@@ -526,11 +561,8 @@ export const updateBranch = async (
         strOrNull(body.email, existing.email),
         strOrNull(body.managerName, existing.manager_name),
         strOrNull(body.address, existing.address),
-        body.status !== undefined
-          ? body.status === "inactive"
-            ? "inactive"
-            : "active"
-          : existing.status,
+        nextIsMain ? 1 : 0,
+        nextStatus,
         strOrNull(body.notes, existing.notes),
         id,
       ]
@@ -552,6 +584,62 @@ export const updateBranch = async (
       message: "Failed to update branch",
       error: error.message,
     });
+  }
+};
+
+export const setMainBranch = async (
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> => {
+  const connection = await pool.getConnection();
+  try {
+    await ensureBranchTables();
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ success: false, message: "Invalid branch ID" });
+      return;
+    }
+
+    await connection.beginTransaction();
+    const [rows]: any = await connection.query(
+      "SELECT id, name FROM branches WHERE id = ? LIMIT 1 FOR UPDATE",
+      [id]
+    );
+    if (!rows || rows.length === 0) {
+      await connection.rollback();
+      res.status(404).json({ success: false, message: "Branch not found" });
+      return;
+    }
+
+    // Only one branch can ever be Main Branch at a time
+    await connection.query("UPDATE branches SET is_main = 0");
+    await connection.query(
+      "UPDATE branches SET is_main = 1, status = 'active' WHERE id = ?",
+      [id]
+    );
+    await connection.commit();
+
+    const [updated]: any = await pool.query(
+      "SELECT * FROM branches WHERE id = ? LIMIT 1",
+      [id]
+    );
+
+    res.json({
+      success: true,
+      message: `"${rows[0].name}" is now set as the Main Branch. Previous main branch flag was removed automatically.`,
+      data: normalizeBranch(updated[0]),
+    });
+  } catch (error: any) {
+    try {
+      await connection.rollback();
+    } catch (_) {}
+    res.status(500).json({
+      success: false,
+      message: "Failed to set main branch",
+      error: error.message,
+    });
+  } finally {
+    connection.release();
   }
 };
 

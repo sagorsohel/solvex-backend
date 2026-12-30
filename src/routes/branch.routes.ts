@@ -5,6 +5,7 @@ import {
   getBranchById,
   createBranch,
   updateBranch,
+  setMainBranch,
   deleteBranch,
   getBranchTransfers,
   createBranchTransfer,
@@ -18,6 +19,7 @@ branchesRouter.get("/", requirePermission("inventory", "view"), getBranches);
 branchesRouter.get("/:id", requirePermission("inventory", "view"), getBranchById);
 branchesRouter.post("/", requirePermission("inventory", "create"), createBranch);
 branchesRouter.put("/:id", requirePermission("inventory", "edit"), updateBranch);
+branchesRouter.patch("/:id/set-main", requirePermission("inventory", "edit"), setMainBranch);
 branchesRouter.delete("/:id", requirePermission("inventory", "delete"), deleteBranch);
 
 export const branchTransfersRouter = Router();
