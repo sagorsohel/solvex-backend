@@ -3,7 +3,7 @@ import bcrypt from "bcryptjs";
 import { eq, desc } from "drizzle-orm";
 import { db, pool } from "../db/index.js";
 import { users, activityLogs } from "../db/schema.js";
-import { AuthenticatedRequest } from "../middleware/auth.js";
+import { AuthenticatedRequest, invalidateUserPermCache } from "../middleware/auth.js";
 
 // Helper to ensure MySQL database schema matches application requirements
 let usersColumnsEnsured = false;
@@ -228,6 +228,7 @@ export const updateUser = async (req: AuthenticatedRequest, res: Response): Prom
         .set(updateData)
         .where(eq(users.id, Number(id)));
 
+      invalidateUserPermCache(Number(id));
       res.json({ success: true, message: "User updated successfully." });
       return;
     } catch (dbErr: any) {
@@ -268,6 +269,7 @@ export const deleteUser = async (req: AuthenticatedRequest, res: Response): Prom
       }
 
       await db.delete(users).where(eq(users.id, Number(id)));
+      invalidateUserPermCache(Number(id));
       res.json({ success: true, message: "User deleted successfully." });
       return;
     } catch (_) {}

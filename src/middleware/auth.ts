@@ -101,10 +101,23 @@ const MODULE_LABELS: Record<string, string> = {
   settings: "Settings",
 };
 
+// Short-TTL in-memory cache for live user permissions to avoid an extra DB round-trip
+// on every single API request while still invalidating immediately on user updates.
+const PERM_CACHE_TTL_MS = 30_000;
+const permCache = new Map<
+  number,
+  { role: string; status: string; permissions: any; expiresAt: number }
+>();
+
+export const invalidateUserPermCache = (userId?: number) => {
+  if (userId !== undefined) permCache.delete(Number(userId));
+  else permCache.clear();
+};
+
 /**
  * Granular module-level permission middleware
- * Reads live user role/status/permissions from database so permission edits
- * apply immediately without forcing users to re-login.
+ * Reads live user role/status/permissions from database (cached for 30s)
+ * so permission edits apply immediately without slowing down every request.
  */
 export const requirePermission = (moduleName: string, action: PermissionAction) => {
   return async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
@@ -118,23 +131,39 @@ export const requirePermission = (moduleName: string, action: PermissionAction) 
     let perms = req.user.permissions;
 
     try {
-      if (req.user.id) {
-        const rows = await db
-          .select({
-            role: users.role,
-            status: users.status,
-            permissions: users.permissions,
-          })
-          .from(users)
-          .where(eq(users.id, Number(req.user.id)))
-          .limit(1);
-
-        if (rows && rows.length > 0) {
-          role = rows[0].role;
-          status = rows[0].status || "active";
-          perms = (rows[0].permissions as any) || null;
+      const uid = Number(req.user.id);
+      if (uid) {
+        const cached = permCache.get(uid);
+        if (cached && cached.expiresAt > Date.now()) {
+          role = cached.role;
+          status = cached.status;
+          perms = cached.permissions;
           req.user.role = role;
           req.user.permissions = perms;
+        } else {
+          const rows = await db
+            .select({
+              role: users.role,
+              status: users.status,
+              permissions: users.permissions,
+            })
+            .from(users)
+            .where(eq(users.id, uid))
+            .limit(1);
+
+          if (rows && rows.length > 0) {
+            role = rows[0].role;
+            status = rows[0].status || "active";
+            perms = (rows[0].permissions as any) || null;
+            permCache.set(uid, {
+              role,
+              status,
+              permissions: perms,
+              expiresAt: Date.now() + PERM_CACHE_TTL_MS,
+            });
+            req.user.role = role;
+            req.user.permissions = perms;
+          }
         }
       }
     } catch (_) {

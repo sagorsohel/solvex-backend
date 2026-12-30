@@ -266,48 +266,10 @@ export const getInventoryItems = async (
     const orderBySql = orderMap[sortBy] || orderMap.newest;
     const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
 
-    // Load branch stock breakdown safely so opening/transferred branch stock is always visible
-    // as part of the product's total_stock without double-counting inventory_items.stock.
-    const branchMap = new Map<
-      number,
-      {
-        totalBranchStock: number;
-        branches: Array<{
-          branchId: number;
-          branchName: string;
-          branchCode: string;
-          isMain: boolean;
-          stock: number;
-        }>;
-      }
-    >();
-    try {
-      await ensureBranchTables();
-      const [biRows]: any = await pool.query(`
-        SELECT bi.inventory_item_id, bi.branch_id, bi.stock,
-               b.name AS branch_name, b.branch_code, b.is_main
-        FROM branch_inventory bi
-        INNER JOIN branches b ON b.id = bi.branch_id
-        WHERE bi.stock > 0
-        ORDER BY b.is_main DESC, b.name ASC
-      `);
-      for (const bi of biRows || []) {
-        const iid = Number(bi.inventory_item_id);
-        const qty = Math.max(0, Number(bi.stock) || 0);
-        if (!branchMap.has(iid)) {
-          branchMap.set(iid, { totalBranchStock: 0, branches: [] });
-        }
-        const entry = branchMap.get(iid)!;
-        entry.totalBranchStock += qty;
-        entry.branches.push({
-          branchId: Number(bi.branch_id),
-          branchName: bi.branch_name,
-          branchCode: bi.branch_code,
-          isMain: Boolean(bi.is_main),
-          stock: qty,
-        });
-      }
-    } catch (_) {}
+    // Explicit lightweight column projection — excludes giant legacy CMS columns
+    // (features, gallery_images, datasheet_specs, brochures, translations, full description)
+    // so list responses stay tiny and ultra-fast.
+    const LIST_COLS = `id, title, slug, sku, barcode, category, model, purchase_price, selling_price, price, stock, status, image, LEFT(description, 160) AS description, created_at, updated_at`;
 
     // Fetch matching rows (stock filter applied below using total_stock = main + branches)
     const baseWhereClauses: string[] = [];
@@ -325,15 +287,75 @@ export const getInventoryItems = async (
     }
     const baseWhereSql =
       baseWhereClauses.length > 0 ? `WHERE ${baseWhereClauses.join(" AND ")}` : "";
+    const hasFilter = baseWhereClauses.length > 0;
 
-    const [rows]: any = await pool.query(
-      `SELECT * FROM inventory_items ${baseWhereSql} ORDER BY ${orderBySql}`,
-      baseParams
-    );
+    // Run independent queries in parallel for minimum latency
+    const [rowsResult, biResult, statsRowsResult, catResult] = await Promise.all([
+      pool.query(
+        `SELECT ${LIST_COLS} FROM inventory_items ${baseWhereSql} ORDER BY ${orderBySql}`,
+        baseParams
+      ),
+      ensureBranchTables()
+        .then(() =>
+          pool.query(`
+            SELECT bi.inventory_item_id, bi.branch_id, bi.stock,
+                   b.name AS branch_name, b.branch_code, b.is_main
+            FROM branch_inventory bi
+            INNER JOIN branches b ON b.id = bi.branch_id
+            WHERE bi.stock > 0
+            ORDER BY b.is_main DESC, b.name ASC
+          `)
+        )
+        .catch(() => [[]]),
+      hasFilter
+        ? pool.query(
+            `SELECT id, stock, purchase_price, selling_price, price FROM inventory_items`
+          )
+        : Promise.resolve([null]),
+      hasFilter
+        ? pool.query(
+            "SELECT DISTINCT category FROM inventory_items WHERE category IS NOT NULL AND category != '' ORDER BY category ASC"
+          )
+        : Promise.resolve([null]),
+    ]);
 
-    const [allItemsForStats]: any = await pool.query(
-      `SELECT id, stock, purchase_price, selling_price, price FROM inventory_items`
-    );
+    const rows: any[] = (rowsResult as any)?.[0] || [];
+    const biRows: any[] = (biResult as any)?.[0] || [];
+
+    const branchMap = new Map<
+      number,
+      {
+        totalBranchStock: number;
+        branches: Array<{
+          branchId: number;
+          branchName: string;
+          branchCode: string;
+          isMain: boolean;
+          stock: number;
+        }>;
+      }
+    >();
+    for (const bi of biRows) {
+      const iid = Number(bi.inventory_item_id);
+      const qty = Math.max(0, Number(bi.stock) || 0);
+      if (!branchMap.has(iid)) {
+        branchMap.set(iid, { totalBranchStock: 0, branches: [] });
+      }
+      const entry = branchMap.get(iid)!;
+      entry.totalBranchStock += qty;
+      entry.branches.push({
+        branchId: Number(bi.branch_id),
+        branchName: bi.branch_name,
+        branchCode: bi.branch_code,
+        isMain: Boolean(bi.is_main),
+        stock: qty,
+      });
+    }
+
+    // Reuse already-fetched rows when unfiltered (saves an entire DB query!)
+    const allItemsForStats: any[] = hasFilter
+      ? (statsRowsResult as any)?.[0] || []
+      : rows;
 
     let totalStockUnits = 0;
     let mainStockUnits = 0;
@@ -344,7 +366,9 @@ export const getInventoryItems = async (
     let lowStockCount = 0;
     let outOfStockCount = 0;
 
-    for (const r of allItemsForStats || []) {
+    const catSet = new Set<string>();
+    for (const r of allItemsForStats) {
+      if (!hasFilter && r.category) catSet.add(String(r.category));
       const mainQty = Math.max(0, Number(r.stock) || 0);
       const brQty = branchMap.get(Number(r.id))?.totalBranchStock || 0;
       const totQty = mainQty + brQty;
@@ -364,7 +388,7 @@ export const getInventoryItems = async (
       }
     }
 
-    const enrichedRows = (rows || [])
+    const enrichedRows = rows
       .map((row: any) => {
         const norm = normalizeInventoryItem(row);
         const brInfo = branchMap.get(norm.id);
@@ -391,19 +415,18 @@ export const getInventoryItems = async (
       enrichedRows.sort((a: any, b: any) => b.total_stock - a.total_stock);
     }
 
-    const [catRows]: any = await pool.query(
-      "SELECT DISTINCT category FROM inventory_items WHERE category IS NOT NULL AND category != '' ORDER BY category ASC"
-    );
+    const categories = hasFilter
+      ? ((catResult as any)?.[0] || []).map((c: any) => c.category)
+      : Array.from(catSet).sort((a, b) => a.localeCompare(b));
 
-    // unused variable silenced cleanly
     void whereSql;
 
     res.json({
       success: true,
       data: enrichedRows,
-      categories: (catRows || []).map((c: any) => c.category),
+      categories,
       stats: {
-        totalItems: (allItemsForStats || []).length,
+        totalItems: allItemsForStats.length,
         totalStockUnits,
         mainStockUnits,
         branchStockUnits,
