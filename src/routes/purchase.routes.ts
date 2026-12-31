@@ -11,6 +11,9 @@ import {
   receivePurchase,
   settlePurchaseDue,
   settleSupplierDue,
+  createSupplierAdvance,
+  updateSupplierAdvance,
+  deleteSupplierAdvance,
   deletePurchase,
 } from "../controllers/purchase.controller.js";
 import { verifyToken, requirePermission } from "../middleware/auth.js";
@@ -21,6 +24,9 @@ suppliersRouter.get("/", requirePermission("purchases", "view"), getSuppliers);
 suppliersRouter.get("/:id", requirePermission("purchases", "view"), getSupplierById);
 suppliersRouter.post("/", requirePermission("purchases", "create"), createSupplier);
 suppliersRouter.post("/:id/settle-due", requirePermission("purchases", "edit"), settleSupplierDue);
+suppliersRouter.post("/:id/advances", requirePermission("purchases", "edit"), createSupplierAdvance);
+suppliersRouter.put("/advances/:advanceId", requirePermission("purchases", "edit"), updateSupplierAdvance);
+suppliersRouter.delete("/advances/:advanceId", requirePermission("purchases", "delete"), deleteSupplierAdvance);
 suppliersRouter.put("/:id", requirePermission("purchases", "edit"), updateSupplier);
 suppliersRouter.delete("/:id", requirePermission("purchases", "delete"), deleteSupplier);
 

@@ -419,12 +419,25 @@ export const getFullFinancialReport = async (
         COUNT(*) AS totalProducts,
         COALESCE(SUM(stock), 0) AS totalUnits,
         SUM(CASE WHEN stock > 0 THEN 1 ELSE 0 END) AS inStockItems,
-        SUM(CASE WHEN stock > 0 AND stock <= 5 THEN 1 ELSE 0 END) AS lowStockItems,
+        SUM(CASE WHEN stock > 0 AND stock <= COALESCE(low_stock_threshold, 5) THEN 1 ELSE 0 END) AS lowStockItems,
         SUM(CASE WHEN stock <= 0 THEN 1 ELSE 0 END) AS outOfStockItems,
         COALESCE(SUM(GREATEST(stock, 0) * purchase_price), 0) AS costValue,
         COALESCE(SUM(GREATEST(stock, 0) * selling_price), 0) AS sellingValue
       FROM inventory_items
     `);
+    // Use exact FIFO remaining batch cost valuation when available
+    let fifoBatchCostTotal = 0;
+    let fifoBatchUnits = 0;
+    try {
+      const [batchValRows]: any = await pool.query(`
+        SELECT COALESCE(SUM(remaining_qty * unit_cost), 0) AS batchCostValue,
+               COALESCE(SUM(remaining_qty), 0) AS batchUnits
+        FROM inventory_batches
+        WHERE status = 'active' AND remaining_qty > 0 AND branch_id IS NULL
+      `);
+      fifoBatchCostTotal = round2(Number(batchValRows?.[0]?.batchCostValue) || 0);
+      fifoBatchUnits = Number(batchValRows?.[0]?.batchUnits) || 0;
+    } catch {}
     const [branchCountRows]: any = await pool.query(`SELECT COUNT(*) AS cnt FROM branches`);
     const [branchStockRows]: any = await pool.query(`
       SELECT
@@ -443,7 +456,10 @@ export const getFullFinancialReport = async (
     `);
 
     const mainInv = invRows?.[0] || {};
-    const mainCostValue = round2(Number(mainInv.costValue) || 0);
+    const mainCostValue =
+      fifoBatchUnits > 0
+        ? fifoBatchCostTotal
+        : round2(Number(mainInv.costValue) || 0);
     const mainSellValue = round2(Number(mainInv.sellingValue) || 0);
     const mainUnits = Number(mainInv.totalUnits) || 0;
 
@@ -478,9 +494,26 @@ export const getFullFinancialReport = async (
     // =====================================================
     // 9. COMPLETE PROFIT & LOSS + NET WORTH CALCULATIONS
     // =====================================================
+    // Prevent double-counting any PO extra cost already absorbed into sold FIFO COGS
+    let allocatedExtraInSoldCogs = 0;
+    try {
+      const sibDw = buildDateWhere("s.sale_date", startDate, endDate);
+      const [allocRows]: any = await pool.query(
+        `SELECT COALESCE(SUM(sib.extra_cost_per_unit * sib.quantity), 0) AS allocated
+         FROM sale_item_batches sib
+         INNER JOIN sales s ON s.id = sib.sale_id
+         ${sibDw.sql}`,
+        sibDw.params
+      );
+      allocatedExtraInSoldCogs = round2(Number(allocRows?.[0]?.allocated) || 0);
+    } catch {}
+
     const totalOperatingExpenses = round2(Number(expTotalsRows?.[0]?.totalExpensesBdt) || 0);
+    const effectiveServiceAndExtraCost = round2(
+      Math.max(0, totalServiceAndExtraCost - allocatedExtraInSoldCogs)
+    );
     const totalDeductions = round2(
-      totalOperatingExpenses + totalServiceAndExtraCost + loanInterestPaid
+      totalOperatingExpenses + effectiveServiceAndExtraCost + loanInterestPaid
     );
     const netProfit = round2(grossProductProfit - totalDeductions);
     const grossMarginPct = salesRevenue > 0 ? round2((grossProductProfit / salesRevenue) * 100) : 0;

@@ -643,6 +643,20 @@ export const createPurchaseReturn = async (
         );
       }
 
+      // Also decrement remaining_qty in the matching FIFO batch for this purchase item
+      const [batchRows]: any = await connection.query(
+        "SELECT id, remaining_qty FROM inventory_batches WHERE purchase_item_id = ? LIMIT 1 FOR UPDATE",
+        [poItemId]
+      );
+      if (batchRows && batchRows.length > 0) {
+        const b = batchRows[0];
+        const nextRem = Math.max(0, (Number(b.remaining_qty) || 0) - qty);
+        await connection.query(
+          "UPDATE inventory_batches SET remaining_qty = ?, status = ? WHERE id = ?",
+          [nextRem, nextRem <= 0 ? "exhausted" : "active", Number(b.id)]
+        );
+      }
+
       computedItems.push({
         purchaseItemId: poItemId,
         productId: poItem.product_id ? Number(poItem.product_id) : null,

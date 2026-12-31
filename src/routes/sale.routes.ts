@@ -3,6 +3,9 @@ import {
   getCustomers,
   getCustomerById,
   settleCustomerDue,
+  createCustomerAdvance,
+  updateCustomerAdvance,
+  deleteCustomerAdvance,
   createCustomer,
   updateCustomer,
   deleteCustomer,
@@ -20,6 +23,9 @@ customersRouter.get("/", requirePermission("sales", "view"), getCustomers);
 customersRouter.get("/:id", requirePermission("sales", "view"), getCustomerById);
 customersRouter.post("/", requirePermission("sales", "create"), createCustomer);
 customersRouter.post("/:id/settle-due", requirePermission("sales", "edit"), settleCustomerDue);
+customersRouter.post("/:id/advances", requirePermission("sales", "edit"), createCustomerAdvance);
+customersRouter.put("/advances/:advanceId", requirePermission("sales", "edit"), updateCustomerAdvance);
+customersRouter.delete("/advances/:advanceId", requirePermission("sales", "delete"), deleteCustomerAdvance);
 customersRouter.put("/:id", requirePermission("sales", "edit"), updateCustomer);
 customersRouter.delete("/:id", requirePermission("sales", "delete"), deleteCustomer);
 

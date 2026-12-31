@@ -2,7 +2,11 @@ import { Response } from "express";
 import { AuthenticatedRequest } from "../middleware/auth.js";
 import { db, pool } from "../db/index.js";
 import { activityLogs } from "../db/schema.js";
-import { ensureInventoryTable, generateUniqueInventorySku } from "./inventory.controller.js";
+import {
+  ensureInventoryTable,
+  generateUniqueInventorySku,
+  createInventoryBatch,
+} from "./inventory.controller.js";
 import { ensureServiceProviderTables } from "./service-provider.controller.js";
 import { checkPeriodLocked } from "./period-closing.controller.js";
 
@@ -142,6 +146,29 @@ export const ensurePurchaseTables = async (): Promise<void> => {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
 
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS supplier_advances (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        advance_no VARCHAR(50) NOT NULL UNIQUE,
+        supplier_id INT NOT NULL,
+        entry_type ENUM('deposit', 'applied') NOT NULL DEFAULT 'deposit',
+        amount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+        applied_purchase_id INT NULL,
+        applied_invoice_no VARCHAR(50) NULL,
+        advance_date VARCHAR(20) NOT NULL,
+        payment_method VARCHAR(50) NOT NULL DEFAULT 'cash',
+        reference_no VARCHAR(100) NULL,
+        notes TEXT NULL,
+        recorded_by INT NULL,
+        recorded_by_name VARCHAR(191) NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_sadv_supplier (supplier_id),
+        INDEX idx_sadv_purchase (applied_purchase_id),
+        INDEX idx_sadv_date (advance_date)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
+
     // Safely migrate receive columns on existing purchases table (existing rows default to 'received' so stock isn't double-counted)
     try {
       const dbName = process.env.DB_NAME || "solvex_db";
@@ -206,24 +233,80 @@ const generateNextCode = async (
   return candidate;
 };
 
-const normalizeSupplier = (row: any) => ({
+const normalizeSupplierAdvance = (row: any) => ({
   id: Number(row.id),
-  supplierCode: row.supplier_code,
-  name: row.name,
-  company: row.company || null,
-  phone: row.phone,
-  email: row.email || null,
-  address: row.address || null,
+  advanceNo: String(row.advance_no),
+  supplierId: Number(row.supplier_id),
+  entryType: (row.entry_type === "applied" ? "applied" : "deposit") as "deposit" | "applied",
+  amount: Number(row.amount) || 0,
+  appliedPurchaseId: row.applied_purchase_id ? Number(row.applied_purchase_id) : null,
+  appliedInvoiceNo: row.applied_invoice_no || null,
+  advanceDate: String(row.advance_date || ""),
+  paymentMethod: row.payment_method || "cash",
+  referenceNo: row.reference_no || null,
   notes: row.notes || null,
-  totalOrders: row.total_orders !== undefined ? Number(row.total_orders) || 0 : undefined,
-  totalPurchased: row.total_purchased !== undefined ? Number(row.total_purchased) || 0 : undefined,
-  totalPaid: row.total_paid !== undefined ? Number(row.total_paid) || 0 : undefined,
-  totalDue: row.total_due !== undefined ? Number(row.total_due) || 0 : undefined,
-  openInvoicesCount:
-    row.open_invoices_count !== undefined ? Number(row.open_invoices_count) || 0 : undefined,
+  recordedBy: row.recorded_by ? Number(row.recorded_by) : null,
+  recordedByName: row.recorded_by_name || null,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
 });
+
+const generateSupplierAdvanceNo = async (
+  executor: { query: (sql: string, params?: any[]) => Promise<any> }
+): Promise<string> => {
+  const year = new Date().getFullYear();
+  const prefix = `SADV-${year}-`;
+  const [rows]: any = await executor.query(
+    `SELECT advance_no AS code FROM supplier_advances WHERE advance_no LIKE ? ORDER BY id DESC LIMIT 1`,
+    [`${prefix}%`]
+  );
+  let nextSeq = 1;
+  if (rows?.[0]?.code) {
+    const parts = String(rows[0].code).split("-");
+    const last = parseInt(parts[parts.length - 1], 10);
+    if (Number.isFinite(last) && last > 0) nextSeq = last + 1;
+  }
+  let candidate = `${prefix}${String(nextSeq).padStart(4, "0")}`;
+  for (let i = 0; i < 10; i++) {
+    const [exists]: any = await executor.query(
+      "SELECT id FROM supplier_advances WHERE advance_no = ? LIMIT 1",
+      [candidate]
+    );
+    if (!exists || exists.length === 0) break;
+    nextSeq += 1;
+    candidate = `${prefix}${String(nextSeq).padStart(4, "0")}`;
+  }
+  return candidate;
+};
+
+const normalizeSupplier = (row: any) => {
+  const totalDue = row.total_due !== undefined ? Number(row.total_due) || 0 : 0;
+  const advDeposited = Number(row.advance_deposited) || 0;
+  const advUsed = Number(row.advance_used) || 0;
+  const advanceBalance = round2(Math.max(0, advDeposited - advUsed));
+  return {
+    id: Number(row.id),
+    supplierCode: row.supplier_code,
+    name: row.name,
+    company: row.company || null,
+    phone: row.phone,
+    email: row.email || null,
+    address: row.address || null,
+    notes: row.notes || null,
+    totalOrders: row.total_orders !== undefined ? Number(row.total_orders) || 0 : undefined,
+    totalPurchased: row.total_purchased !== undefined ? Number(row.total_purchased) || 0 : undefined,
+    totalPaid: row.total_paid !== undefined ? Number(row.total_paid) || 0 : undefined,
+    totalDue: row.total_due !== undefined ? totalDue : undefined,
+    totalAdvanceDeposited: round2(advDeposited),
+    totalAdvanceUsed: round2(advUsed),
+    advanceBalance,
+    netDue: round2(totalDue - advanceBalance),
+    openInvoicesCount:
+      row.open_invoices_count !== undefined ? Number(row.open_invoices_count) || 0 : undefined,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+};
 
 const normalizePurchaseItem = (row: any) => ({
   id: Number(row.id),
@@ -325,7 +408,9 @@ export const getSuppliers = async (
         COALESCE(SUM(p.net_total), 0) AS total_purchased,
         COALESCE(SUM(p.paid_amount), 0) AS total_paid,
         COALESCE(SUM(p.due_amount), 0) AS total_due,
-        SUM(CASE WHEN p.due_amount > 0 THEN 1 ELSE 0 END) AS open_invoices_count
+        SUM(CASE WHEN p.due_amount > 0 THEN 1 ELSE 0 END) AS open_invoices_count,
+        COALESCE((SELECT SUM(sa.amount) FROM supplier_advances sa WHERE sa.supplier_id = s.id AND sa.entry_type = 'deposit'), 0) AS advance_deposited,
+        COALESCE((SELECT SUM(sa.amount) FROM supplier_advances sa WHERE sa.supplier_id = s.id AND sa.entry_type = 'applied'), 0) AS advance_used
       FROM suppliers s
       LEFT JOIN purchases p ON p.supplier_id = s.id
       ${whereSql}
@@ -369,7 +454,9 @@ export const getSupplierById = async (
         COALESCE(SUM(p.net_total), 0) AS total_purchased,
         COALESCE(SUM(p.paid_amount), 0) AS total_paid,
         COALESCE(SUM(p.due_amount), 0) AS total_due,
-        SUM(CASE WHEN p.due_amount > 0 THEN 1 ELSE 0 END) AS open_invoices_count
+        SUM(CASE WHEN p.due_amount > 0 THEN 1 ELSE 0 END) AS open_invoices_count,
+        COALESCE((SELECT SUM(sa.amount) FROM supplier_advances sa WHERE sa.supplier_id = s.id AND sa.entry_type = 'deposit'), 0) AS advance_deposited,
+        COALESCE((SELECT SUM(sa.amount) FROM supplier_advances sa WHERE sa.supplier_id = s.id AND sa.entry_type = 'applied'), 0) AS advance_used
       FROM suppliers s
       LEFT JOIN purchases p ON p.supplier_id = s.id
       WHERE s.id = ?
@@ -417,6 +504,11 @@ export const getSupplierById = async (
       }
     }
 
+    const [advanceRows]: any = await pool.query(
+      `SELECT * FROM supplier_advances WHERE supplier_id = ? ORDER BY advance_date DESC, id DESC`,
+      [id]
+    );
+
     res.json({
       success: true,
       data: {
@@ -429,6 +521,7 @@ export const getSupplierById = async (
           )
         ),
         payments: normalizedPayments,
+        advances: (advanceRows || []).map(normalizeSupplierAdvance),
       },
     });
   } catch (error: any) {
@@ -800,6 +893,8 @@ export const createPurchase = async (
     purchaseDiscountType,
     purchaseDiscountValue,
     paidAmount,
+    useAdvance,
+    advanceAmount,
     paymentMethod,
     notes,
     updateProductPrices = true,
@@ -1103,11 +1198,33 @@ export const createPurchase = async (
 
     const netTotal = round2(Math.max(0, overallBase - purchaseDiscountAmount));
 
+    // Auto-apply Supplier Advance if requested & available
+    let appliedAdvanceAmount = 0;
+    if (useAdvance && resolvedSupplier.id) {
+      const [advRows]: any = await connection.query(
+        `SELECT
+          COALESCE(SUM(CASE WHEN entry_type = 'deposit' THEN amount ELSE 0 END), 0) AS deposited,
+          COALESCE(SUM(CASE WHEN entry_type = 'applied' THEN amount ELSE 0 END), 0) AS used
+         FROM supplier_advances WHERE supplier_id = ? FOR UPDATE`,
+        [resolvedSupplier.id]
+      );
+      const availAdv = round2(
+        Math.max(0, (Number(advRows?.[0]?.deposited) || 0) - (Number(advRows?.[0]?.used) || 0))
+      );
+      const reqAdv =
+        advanceAmount !== undefined && advanceAmount !== null && advanceAmount !== ""
+          ? Math.max(0, Number(advanceAmount) || 0)
+          : availAdv;
+      appliedAdvanceAmount = round2(Math.min(netTotal, availAdv, reqAdv));
+    }
+
+    const remainingAfterAdvance = round2(Math.max(0, netTotal - appliedAdvanceAmount));
     const rawPaid =
       paidAmount === undefined || paidAmount === null || paidAmount === ""
-        ? netTotal
+        ? remainingAfterAdvance
         : Math.max(0, Number(paidAmount) || 0);
-    const finalPaid = round2(Math.min(netTotal, rawPaid));
+    const cashPaidNow = round2(Math.min(remainingAfterAdvance, rawPaid));
+    const finalPaid = round2(Math.min(netTotal, cashPaidNow + appliedAdvanceAmount));
     const dueAmount = round2(Math.max(0, netTotal - finalPaid));
 
     const paymentStatus: "paid" | "partial" | "due" =
@@ -1175,7 +1292,7 @@ export const createPurchase = async (
     const purchaseId = Number(poResult.insertId);
 
     for (const item of computedItems) {
-      await connection.query(
+      const [poItemResult]: any = await connection.query(
         `INSERT INTO purchase_items
           (purchase_id, product_id, is_new_product, product_title, product_sku, product_category,
            unit_purchase_price, unit_selling_price, quantity, discount_type, discount_value, discount_amount, line_total)
@@ -1197,17 +1314,46 @@ export const createPurchase = async (
         ]
       );
 
-      // Immediately add purchased quantity into Accounting Inventory stock
+      const purchaseItemId = Number(poItemResult.insertId);
+
+      // Immediately add purchased quantity into Accounting Inventory stock & lock one-time opening stock
       if (item.productId && item.quantity > 0) {
         await connection.query(
-          "UPDATE inventory_items SET stock = stock + ?, is_upcoming = 0 WHERE id = ?",
+          "UPDATE inventory_items SET stock = stock + ?, is_upcoming = 0, opening_stock_used = 1 WHERE id = ?",
           [item.quantity, Number(item.productId)]
         );
+
+        // Compute true landed unit cost: proportional share of overall PO discount & extra costs
+        const valueShare = itemsNet > 0 ? item.lineTotal / itemsNet : 1 / Math.max(1, computedItems.length);
+        const itemPoDiscShare = purchaseDiscountAmount > 0 ? purchaseDiscountAmount * valueShare : 0;
+        const baseUnitCost = round2(
+          Math.max(0, (item.lineTotal - itemPoDiscShare) / item.quantity)
+        );
+        const itemExtraShare = extraCostTotal > 0 ? extraCostTotal * valueShare : 0;
+        const extraCostPerUnit = round2(Math.max(0, itemExtraShare / item.quantity));
+
+        await createInventoryBatch(connection, {
+          inventoryItemId: Number(item.productId),
+          branchId: null,
+          sourceType: "purchase",
+          purchaseId,
+          purchaseItemId,
+          purchaseInvoiceNo: invoiceNo,
+          receivedDate: cleanDate,
+          baseUnitCost,
+          extraCostPerUnit,
+          sellingPrice: item.unitSellingPrice > 0 ? item.unitSellingPrice : item.unitPurchasePrice,
+          qty: item.quantity,
+          notes:
+            extraCostPerUnit > 0
+              ? `PO #${invoiceNo} (Base ৳${baseUnitCost.toFixed(2)} + Extra ৳${extraCostPerUnit.toFixed(2)}/pc)`
+              : `PO #${invoiceNo}`,
+        });
       }
     }
 
-    // 5. Log initial payment in supplier_payments for complete history tracking
-    if (finalPaid > 0) {
+    // 5. Log initial cash payment in supplier_payments & applied advance in supplier_advances
+    if (cashPaidNow > 0) {
       await connection.query(
         `INSERT INTO supplier_payments
           (supplier_id, purchase_id, invoice_no, payment_type, amount, payment_date, payment_method, reference_no, notes, recorded_by, recorded_by_name)
@@ -1216,11 +1362,32 @@ export const createPurchase = async (
           resolvedSupplier.id,
           purchaseId,
           invoiceNo,
-          finalPaid.toFixed(2),
+          cashPaidNow.toFixed(2),
           cleanDate,
           cleanMethod,
           supplierRefNo ? String(supplierRefNo).trim() : null,
           notes ? `Initial payment on ${invoiceNo}. ${String(notes).trim()}` : `Initial payment on ${invoiceNo}`,
+          req.user?.id || null,
+          req.user?.name || "Admin",
+        ]
+      );
+    }
+
+    if (appliedAdvanceAmount > 0) {
+      const advNo = await generateSupplierAdvanceNo(connection);
+      await connection.query(
+        `INSERT INTO supplier_advances
+          (advance_no, supplier_id, entry_type, amount, applied_purchase_id, applied_invoice_no, advance_date, payment_method, reference_no, notes, recorded_by, recorded_by_name)
+         VALUES (?, ?, 'applied', ?, ?, ?, ?, 'advance', ?, ?, ?, ?)`,
+        [
+          advNo,
+          resolvedSupplier.id,
+          appliedAdvanceAmount.toFixed(2),
+          purchaseId,
+          invoiceNo,
+          cleanDate,
+          invoiceNo,
+          `Auto-applied advance to Purchase PO #${invoiceNo}`,
           req.user?.id || null,
           req.user?.name || "Admin",
         ]
@@ -1846,6 +2013,8 @@ export const deletePurchase = async (
       }
     } catch (_) {}
 
+    // Restore any advance that was applied to this PO
+    await connection.query("DELETE FROM supplier_advances WHERE applied_purchase_id = ?", [id]);
     await connection.query("DELETE FROM supplier_payments WHERE purchase_id = ?", [id]);
     await connection.query("DELETE FROM purchase_items WHERE purchase_id = ?", [id]);
     await connection.query("DELETE FROM purchases WHERE id = ?", [id]);
@@ -1872,6 +2041,247 @@ export const deletePurchase = async (
       message: "Failed to delete purchase",
       error: error.message,
     });
+  } finally {
+    connection.release();
+  }
+};
+
+// ==========================================
+// SUPPLIER ADVANCES CRUD
+// ==========================================
+
+export const createSupplierAdvance = async (
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> => {
+  await ensurePurchaseTables();
+  const supplierId = Number(req.params.id);
+  if (!Number.isFinite(supplierId)) {
+    res.status(400).json({ success: false, message: "Invalid supplier ID" });
+    return;
+  }
+
+  const amount = round2(Math.max(0, Number(req.body?.amount) || 0));
+  if (amount <= 0) {
+    res.status(400).json({ success: false, message: "Advance amount must be greater than 0." });
+    return;
+  }
+
+  const rawDate = String(req.body?.advanceDate || "").trim();
+  const advanceDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+    ? rawDate
+    : new Date().toISOString().slice(0, 10);
+  const rawMethod = String(req.body?.paymentMethod || "cash");
+  const method = (ALLOWED_PAYMENT_METHODS as readonly string[]).includes(rawMethod)
+    ? rawMethod
+    : "cash";
+
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [supRows]: any = await connection.query(
+      "SELECT id, name FROM suppliers WHERE id = ? LIMIT 1",
+      [supplierId]
+    );
+    if (!supRows || supRows.length === 0) {
+      await connection.rollback();
+      res.status(404).json({ success: false, message: "Supplier not found." });
+      return;
+    }
+
+    const advanceNo = await generateSupplierAdvanceNo(connection);
+    const [result]: any = await connection.query(
+      `INSERT INTO supplier_advances
+        (advance_no, supplier_id, entry_type, amount, advance_date, payment_method, reference_no, notes, recorded_by, recorded_by_name)
+       VALUES (?, ?, 'deposit', ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        advanceNo,
+        supplierId,
+        amount.toFixed(2),
+        advanceDate,
+        method,
+        req.body?.referenceNo ? String(req.body.referenceNo).trim() : null,
+        req.body?.notes ? String(req.body.notes).trim() : null,
+        req.user?.id || null,
+        req.user?.name || "Admin",
+      ]
+    );
+    await connection.commit();
+
+    const [created]: any = await pool.query(
+      "SELECT * FROM supplier_advances WHERE id = ? LIMIT 1",
+      [result.insertId]
+    );
+    res.status(201).json({
+      success: true,
+      message: `Advance #${advanceNo} of ৳${amount.toLocaleString("en-BD")} recorded for ${supRows[0].name}.`,
+      data: normalizeSupplierAdvance(created[0]),
+    });
+  } catch (error: any) {
+    await connection.rollback();
+    console.error("createSupplierAdvance Error:", error);
+    res.status(500).json({ success: false, message: "Failed to save advance", error: error.message });
+  } finally {
+    connection.release();
+  }
+};
+
+export const updateSupplierAdvance = async (
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> => {
+  await ensurePurchaseTables();
+  const advanceId = Number(req.params.advanceId);
+  if (!Number.isFinite(advanceId)) {
+    res.status(400).json({ success: false, message: "Invalid advance ID" });
+    return;
+  }
+
+  const amount = round2(Math.max(0, Number(req.body?.amount) || 0));
+  if (amount <= 0) {
+    res.status(400).json({ success: false, message: "Advance amount must be greater than 0." });
+    return;
+  }
+
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows]: any = await connection.query(
+      "SELECT * FROM supplier_advances WHERE id = ? FOR UPDATE",
+      [advanceId]
+    );
+    if (!rows || rows.length === 0) {
+      await connection.rollback();
+      res.status(404).json({ success: false, message: "Advance record not found." });
+      return;
+    }
+    const existing = rows[0];
+    if (existing.entry_type !== "deposit") {
+      await connection.rollback();
+      res.status(400).json({
+        success: false,
+        message: "Applied advance entries are linked to Purchase Orders and cannot be edited directly.",
+      });
+      return;
+    }
+
+    const [balRows]: any = await connection.query(
+      `SELECT
+        COALESCE(SUM(CASE WHEN entry_type = 'deposit' AND id != ? THEN amount ELSE 0 END), 0) AS otherDeposits,
+        COALESCE(SUM(CASE WHEN entry_type = 'applied' THEN amount ELSE 0 END), 0) AS used
+       FROM supplier_advances WHERE supplier_id = ? FOR UPDATE`,
+      [advanceId, Number(existing.supplier_id)]
+    );
+    const otherDeposits = round2(Number(balRows?.[0]?.otherDeposits) || 0);
+    const used = round2(Number(balRows?.[0]?.used) || 0);
+    if (otherDeposits + amount < used - 0.005) {
+      await connection.rollback();
+      res.status(400).json({
+        success: false,
+        message: `Cannot reduce below already-used advance (৳${used.toLocaleString("en-BD")}). Minimum allowed: ৳${Math.max(0, round2(used - otherDeposits)).toLocaleString("en-BD")}.`,
+      });
+      return;
+    }
+
+    const rawDate = String(req.body?.advanceDate || "").trim();
+    const advanceDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+      ? rawDate
+      : String(existing.advance_date).slice(0, 10);
+    const rawMethod = String(req.body?.paymentMethod || existing.payment_method || "cash");
+    const method = (ALLOWED_PAYMENT_METHODS as readonly string[]).includes(rawMethod)
+      ? rawMethod
+      : "cash";
+
+    await connection.query(
+      `UPDATE supplier_advances
+       SET amount = ?, advance_date = ?, payment_method = ?, reference_no = ?, notes = ?
+       WHERE id = ?`,
+      [
+        amount.toFixed(2),
+        advanceDate,
+        method,
+        req.body?.referenceNo !== undefined ? (String(req.body.referenceNo || "").trim() || null) : existing.reference_no,
+        req.body?.notes !== undefined ? (String(req.body.notes || "").trim() || null) : existing.notes,
+        advanceId,
+      ]
+    );
+    await connection.commit();
+
+    const [updated]: any = await pool.query(
+      "SELECT * FROM supplier_advances WHERE id = ? LIMIT 1",
+      [advanceId]
+    );
+    res.json({
+      success: true,
+      message: `Advance #${existing.advance_no} updated.`,
+      data: normalizeSupplierAdvance(updated[0]),
+    });
+  } catch (error: any) {
+    await connection.rollback();
+    console.error("updateSupplierAdvance Error:", error);
+    res.status(500).json({ success: false, message: "Failed to update advance", error: error.message });
+  } finally {
+    connection.release();
+  }
+};
+
+export const deleteSupplierAdvance = async (
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> => {
+  await ensurePurchaseTables();
+  const advanceId = Number(req.params.advanceId);
+  if (!Number.isFinite(advanceId)) {
+    res.status(400).json({ success: false, message: "Invalid advance ID" });
+    return;
+  }
+
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows]: any = await connection.query(
+      "SELECT * FROM supplier_advances WHERE id = ? FOR UPDATE",
+      [advanceId]
+    );
+    if (!rows || rows.length === 0) {
+      await connection.rollback();
+      res.status(404).json({ success: false, message: "Advance record not found." });
+      return;
+    }
+    const existing = rows[0];
+    if (existing.entry_type !== "deposit") {
+      await connection.rollback();
+      res.status(400).json({
+        success: false,
+        message: "Applied advance entries are linked to Purchase Orders. Delete the Purchase Order to restore it.",
+      });
+      return;
+    }
+
+    const [balRows]: any = await connection.query(
+      `SELECT
+        COALESCE(SUM(CASE WHEN entry_type = 'deposit' AND id != ? THEN amount ELSE 0 END), 0) AS otherDeposits,
+        COALESCE(SUM(CASE WHEN entry_type = 'applied' THEN amount ELSE 0 END), 0) AS used
+       FROM supplier_advances WHERE supplier_id = ? FOR UPDATE`,
+      [advanceId, Number(existing.supplier_id)]
+    );
+    const otherDeposits = round2(Number(balRows?.[0]?.otherDeposits) || 0);
+    const used = round2(Number(balRows?.[0]?.used) || 0);
+    if (otherDeposits < used - 0.005) {
+      await connection.rollback();
+      res.status(400).json({
+        success: false,
+        message: `Cannot delete because ৳${used.toLocaleString("en-BD")} of this supplier's advance has already been applied to Purchase Orders.`,
+      });
+      return;
+    }
+
+    await connection.query("DELETE FROM supplier_advances WHERE id = ?", [advanceId]);
+    await connection.commit();
+    res.json({ success: true, message: `Advance #${existing.advance_no} deleted.` });
+  } catch (error: any) {
+    await connection.rollback();
+    res.status(500).json({ success: false, message: "Failed to delete advance", error: error.message });
   } finally {
     connection.release();
   }

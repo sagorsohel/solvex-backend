@@ -2,6 +2,7 @@ import { Response } from "express";
 import { AuthenticatedRequest } from "../middleware/auth.js";
 import { pool } from "../db/index.js";
 import { ensureSalesTables } from "./sale.controller.js";
+import { ensureInventoryTable } from "./inventory.controller.js";
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 
@@ -11,6 +12,7 @@ export const getProfitLossReport = async (
 ): Promise<void> => {
   try {
     await ensureSalesTables();
+    await ensureInventoryTable();
 
     const startDate =
       typeof req.query.startDate === "string" ? req.query.startDate.trim() : "";
@@ -51,7 +53,7 @@ export const getProfitLossReport = async (
       saleParams
     );
 
-    // Load items for sales
+    // Load items + exact FIFO batch consumption breakdown for sales
     const saleIds = (saleRows || []).map((s: any) => Number(s.id));
     const itemsBySaleId: Record<number, any[]> = {};
     if (saleIds.length > 0) {
@@ -59,11 +61,39 @@ export const getProfitLossReport = async (
         `SELECT * FROM sale_items WHERE sale_id IN (?) ORDER BY id ASC`,
         [saleIds]
       );
+      const batchesByItemId: Record<number, any[]> = {};
+      try {
+        const [batchRows]: any = await pool.query(
+          `SELECT * FROM sale_item_batches WHERE sale_id IN (?) ORDER BY id ASC`,
+          [saleIds]
+        );
+        for (const b of batchRows || []) {
+          const siid = Number(b.sale_item_id);
+          if (!batchesByItemId[siid]) batchesByItemId[siid] = [];
+          batchesByItemId[siid].push({
+            id: Number(b.id),
+            batchNo: String(b.batch_no),
+            sourceType: String(b.batch_source_type || "purchase"),
+            purchaseInvoiceNo: b.purchase_invoice_no || null,
+            receivedDate: b.batch_received_date || null,
+            quantity: Number(b.quantity) || 0,
+            baseUnitCost: Number(b.base_unit_cost) || 0,
+            extraCostPerUnit: Number(b.extra_cost_per_unit) || 0,
+            unitCost: Number(b.unit_cost) || 0,
+            unitSellingPrice: Number(b.unit_selling_price) || 0,
+            lineCost: Number(b.line_cost) || 0,
+            lineRevenue: Number(b.line_revenue) || 0,
+            lineProfit: Number(b.line_profit) || 0,
+          });
+        }
+      } catch {}
+
       for (const item of itemRows || []) {
         const sid = Number(item.sale_id);
+        const iid = Number(item.id);
         if (!itemsBySaleId[sid]) itemsBySaleId[sid] = [];
         itemsBySaleId[sid].push({
-          id: Number(item.id),
+          id: iid,
           productTitle: item.product_title,
           productSku: item.product_sku || null,
           productCategory: item.product_category || null,
@@ -73,6 +103,7 @@ export const getProfitLossReport = async (
           discountAmount: Number(item.discount_amount) || 0,
           lineTotal: Number(item.line_total) || 0,
           lineProfit: Number(item.line_profit) || 0,
+          batches: batchesByItemId[iid] || [],
         });
       }
     }
@@ -107,6 +138,9 @@ export const getProfitLossReport = async (
       dueAmount: number;
       notes: string | null;
       recordedBy: string | null;
+      varianceReasons: string[];
+      extraCostInCogs: number;
+      hasMultiBatch: boolean;
       items: any[];
     };
 
@@ -129,7 +163,45 @@ export const getProfitLossReport = async (
       const profit = round2(revenue - cogs);
       const marginPct = revenue > 0 ? round2((profit / revenue) * 100) : 0;
       const totalUnits = items.reduce((sum, i) => sum + (Number(i.quantity) || 0), 0);
+      const totalDiscount = round2(
+        (Number(s.line_discount_total) || 0) + (Number(s.sale_discount_amount) || 0)
+      );
       const itemNames = items.map((i) => i.productTitle).join(", ");
+
+      // Explain WHY profit was higher or lower (A-to-Z FIFO variance insights)
+      const varianceReasons: string[] = [];
+      let extraCostInCogs = 0;
+      let hasMultiBatch = false;
+      for (const it of items) {
+        const bList: any[] = it.batches || [];
+        if (bList.length > 1) {
+          hasMultiBatch = true;
+          const costs = bList.map((b) => Number(b.unitCost) || 0);
+          const minC = Math.min(...costs);
+          const maxC = Math.max(...costs);
+          if (maxC > minC) {
+            varianceReasons.push(
+              `${it.productTitle}: ${bList.length} FIFO batches (৳${minC.toFixed(0)}→৳${maxC.toFixed(0)}/pc cost)`
+            );
+          } else {
+            varianceReasons.push(`${it.productTitle}: split across ${bList.length} batches`);
+          }
+        }
+        for (const b of bList) {
+          extraCostInCogs = round2(
+            extraCostInCogs + (Number(b.extraCostPerUnit) || 0) * (Number(b.quantity) || 0)
+          );
+        }
+      }
+      if (extraCostInCogs > 0) {
+        varianceReasons.push(`Landed PO extra cost in COGS: ৳${extraCostInCogs.toFixed(2)}`);
+      }
+      if (totalDiscount > 0) {
+        varianceReasons.push(`Discount lowered profit by ৳${totalDiscount.toFixed(2)}`);
+      }
+      if (profit < 0) {
+        varianceReasons.push("Sold below FIFO batch cost (loss)");
+      }
 
       allRows.push({
         id: `sale-${s.id}`,
@@ -147,15 +219,16 @@ export const getProfitLossReport = async (
         units: totalUnits,
         revenue,
         cogs,
-        discount: round2(
-          (Number(s.line_discount_total) || 0) + (Number(s.sale_discount_amount) || 0)
-        ),
+        discount: totalDiscount,
         profitImpact: profit,
         marginPct,
         paidAmount: round2(Number(s.paid_amount) || 0),
         dueAmount: round2(Number(s.due_amount) || 0),
         notes: s.notes || null,
         recordedBy: s.created_by_name || null,
+        varianceReasons,
+        extraCostInCogs,
+        hasMultiBatch,
         items,
       });
     }

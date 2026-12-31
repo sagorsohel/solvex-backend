@@ -4,6 +4,11 @@ import { db, pool } from "../db/index.js";
 import { activityLogs } from "../db/schema.js";
 import { ensureProductsColumns } from "./product.controller.js";
 import { checkPeriodLocked } from "./period-closing.controller.js";
+import {
+  ensureInventoryTable,
+  deductFifoBatches,
+  FifoDeductionChunk,
+} from "./inventory.controller.js";
 
 let tablesInitialized = false;
 
@@ -96,6 +101,29 @@ export const ensureSalesTables = async (): Promise<void> => {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
 
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS customer_advances (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        advance_no VARCHAR(50) NOT NULL UNIQUE,
+        customer_id INT NOT NULL,
+        entry_type ENUM('deposit', 'applied') NOT NULL DEFAULT 'deposit',
+        amount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+        applied_sale_id INT NULL,
+        applied_invoice_no VARCHAR(50) NULL,
+        advance_date VARCHAR(20) NOT NULL,
+        payment_method VARCHAR(50) NOT NULL DEFAULT 'cash',
+        reference_no VARCHAR(100) NULL,
+        notes TEXT NULL,
+        recorded_by INT NULL,
+        recorded_by_name VARCHAR(191) NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_cadv_customer (customer_id),
+        INDEX idx_cadv_sale (applied_sale_id),
+        INDEX idx_cadv_date (advance_date)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
+
     tablesInitialized = true;
   } catch (err) {
     console.error("ensureSalesTables Error:", err);
@@ -140,24 +168,80 @@ const generateNextCode = async (
   return candidate;
 };
 
-const normalizeCustomer = (row: any) => ({
+const normalizeCustomerAdvance = (row: any) => ({
   id: Number(row.id),
-  customerCode: row.customer_code,
-  name: row.name,
-  phone: row.phone,
-  email: row.email || null,
-  company: row.company || null,
-  address: row.address || null,
+  advanceNo: String(row.advance_no),
+  customerId: Number(row.customer_id),
+  entryType: (row.entry_type === "applied" ? "applied" : "deposit") as "deposit" | "applied",
+  amount: Number(row.amount) || 0,
+  appliedSaleId: row.applied_sale_id ? Number(row.applied_sale_id) : null,
+  appliedInvoiceNo: row.applied_invoice_no || null,
+  advanceDate: String(row.advance_date || ""),
+  paymentMethod: row.payment_method || "cash",
+  referenceNo: row.reference_no || null,
   notes: row.notes || null,
-  totalOrders: row.total_orders !== undefined ? Number(row.total_orders) || 0 : undefined,
-  totalSpent: row.total_spent !== undefined ? Number(row.total_spent) || 0 : undefined,
-  totalPaid: row.total_paid !== undefined ? Number(row.total_paid) || 0 : undefined,
-  totalDue: row.total_due !== undefined ? Number(row.total_due) || 0 : undefined,
+  recordedBy: row.recorded_by ? Number(row.recorded_by) : null,
+  recordedByName: row.recorded_by_name || null,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
 });
 
-const normalizeSaleItem = (row: any) => ({
+const generateCustomerAdvanceNo = async (
+  executor: { query: (sql: string, params?: any[]) => Promise<any> }
+): Promise<string> => {
+  const year = new Date().getFullYear();
+  const prefix = `CADV-${year}-`;
+  const [rows]: any = await executor.query(
+    `SELECT advance_no AS code FROM customer_advances WHERE advance_no LIKE ? ORDER BY id DESC LIMIT 1`,
+    [`${prefix}%`]
+  );
+  let nextSeq = 1;
+  if (rows?.[0]?.code) {
+    const parts = String(rows[0].code).split("-");
+    const last = parseInt(parts[parts.length - 1], 10);
+    if (Number.isFinite(last) && last > 0) nextSeq = last + 1;
+  }
+  let candidate = `${prefix}${String(nextSeq).padStart(4, "0")}`;
+  for (let i = 0; i < 10; i++) {
+    const [exists]: any = await executor.query(
+      "SELECT id FROM customer_advances WHERE advance_no = ? LIMIT 1",
+      [candidate]
+    );
+    if (!exists || exists.length === 0) break;
+    nextSeq += 1;
+    candidate = `${prefix}${String(nextSeq).padStart(4, "0")}`;
+  }
+  return candidate;
+};
+
+const normalizeCustomer = (row: any) => {
+  const totalDue = row.total_due !== undefined ? Number(row.total_due) || 0 : 0;
+  const advDeposited = Number(row.advance_deposited) || 0;
+  const advUsed = Number(row.advance_used) || 0;
+  const advanceBalance = round2(Math.max(0, advDeposited - advUsed));
+  return {
+    id: Number(row.id),
+    customerCode: row.customer_code,
+    name: row.name,
+    phone: row.phone,
+    email: row.email || null,
+    company: row.company || null,
+    address: row.address || null,
+    notes: row.notes || null,
+    totalOrders: row.total_orders !== undefined ? Number(row.total_orders) || 0 : undefined,
+    totalSpent: row.total_spent !== undefined ? Number(row.total_spent) || 0 : undefined,
+    totalPaid: row.total_paid !== undefined ? Number(row.total_paid) || 0 : undefined,
+    totalDue: row.total_due !== undefined ? totalDue : undefined,
+    totalAdvanceDeposited: round2(advDeposited),
+    totalAdvanceUsed: round2(advUsed),
+    advanceBalance,
+    netDue: round2(totalDue - advanceBalance),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+};
+
+const normalizeSaleItem = (row: any, batches: any[] = []) => ({
   id: Number(row.id),
   saleId: Number(row.sale_id),
   productId: row.product_id ? Number(row.product_id) : null,
@@ -172,6 +256,7 @@ const normalizeSaleItem = (row: any) => ({
   discountAmount: Number(row.discount_amount) || 0,
   lineTotal: Number(row.line_total) || 0,
   lineProfit: Number(row.line_profit) || 0,
+  batches,
 });
 
 const normalizeSale = (row: any, items: any[] = []) => ({
@@ -215,6 +300,7 @@ export const getCustomers = async (
 ): Promise<void> => {
   try {
     await ensureSalesTables();
+  await ensureInventoryTable();
 
     const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
     let whereSql = "";
@@ -234,7 +320,9 @@ export const getCustomers = async (
         COUNT(s.id) AS total_orders,
         COALESCE(SUM(s.net_total), 0) AS total_spent,
         COALESCE(SUM(s.paid_amount), 0) AS total_paid,
-        COALESCE(SUM(s.due_amount), 0) AS total_due
+        COALESCE(SUM(s.due_amount), 0) AS total_due,
+        COALESCE((SELECT SUM(ca.amount) FROM customer_advances ca WHERE ca.customer_id = c.id AND ca.entry_type = 'deposit'), 0) AS advance_deposited,
+        COALESCE((SELECT SUM(ca.amount) FROM customer_advances ca WHERE ca.customer_id = c.id AND ca.entry_type = 'applied'), 0) AS advance_used
       FROM customers c
       LEFT JOIN sales s ON s.customer_id = c.id
       ${whereSql}
@@ -264,6 +352,7 @@ export const getCustomerById = async (
 ): Promise<void> => {
   try {
     await ensureSalesTables();
+  await ensureInventoryTable();
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ success: false, message: "Invalid customer ID" });
@@ -277,7 +366,9 @@ export const getCustomerById = async (
         COUNT(s.id) AS total_orders,
         COALESCE(SUM(s.net_total), 0) AS total_spent,
         COALESCE(SUM(s.paid_amount), 0) AS total_paid,
-        COALESCE(SUM(s.due_amount), 0) AS total_due
+        COALESCE(SUM(s.due_amount), 0) AS total_due,
+        COALESCE((SELECT SUM(ca.amount) FROM customer_advances ca WHERE ca.customer_id = c.id AND ca.entry_type = 'deposit'), 0) AS advance_deposited,
+        COALESCE((SELECT SUM(ca.amount) FROM customer_advances ca WHERE ca.customer_id = c.id AND ca.entry_type = 'applied'), 0) AS advance_used
       FROM customers c
       LEFT JOIN sales s ON s.customer_id = c.id
       WHERE c.id = ?
@@ -301,16 +392,48 @@ export const getCustomerById = async (
     const itemsBySaleId: Record<number, any[]> = {};
 
     if (saleIds.length > 0) {
+      await ensureInventoryTable();
       const [itemRows]: any = await pool.query(
         `SELECT * FROM sale_items WHERE sale_id IN (?) ORDER BY id ASC`,
         [saleIds]
       );
+      const batchesByItemId: Record<number, any[]> = {};
+      try {
+        const [batchRows]: any = await pool.query(
+          `SELECT * FROM sale_item_batches WHERE sale_id IN (?) ORDER BY id ASC`,
+          [saleIds]
+        );
+        for (const b of batchRows || []) {
+          const siid = Number(b.sale_item_id);
+          if (!batchesByItemId[siid]) batchesByItemId[siid] = [];
+          batchesByItemId[siid].push({
+            id: Number(b.id),
+            batchNo: String(b.batch_no),
+            sourceType: String(b.batch_source_type || "purchase"),
+            purchaseInvoiceNo: b.purchase_invoice_no || null,
+            receivedDate: b.batch_received_date || null,
+            quantity: Number(b.quantity) || 0,
+            baseUnitCost: Number(b.base_unit_cost) || 0,
+            extraCostPerUnit: Number(b.extra_cost_per_unit) || 0,
+            unitCost: Number(b.unit_cost) || 0,
+            unitSellingPrice: Number(b.unit_selling_price) || 0,
+            lineCost: Number(b.line_cost) || 0,
+            lineRevenue: Number(b.line_revenue) || 0,
+            lineProfit: Number(b.line_profit) || 0,
+          });
+        }
+      } catch {}
       for (const item of itemRows || []) {
         const sid = Number(item.sale_id);
         if (!itemsBySaleId[sid]) itemsBySaleId[sid] = [];
-        itemsBySaleId[sid].push(normalizeSaleItem(item));
+        itemsBySaleId[sid].push(normalizeSaleItem(item, batchesByItemId[Number(item.id)] || []));
       }
     }
+
+    const [advanceRows]: any = await pool.query(
+      `SELECT * FROM customer_advances WHERE customer_id = ? ORDER BY advance_date DESC, id DESC`,
+      [id]
+    );
 
     res.json({
       success: true,
@@ -319,6 +442,7 @@ export const getCustomerById = async (
         sales: (saleRows || []).map((row: any) =>
           normalizeSale(row, itemsBySaleId[Number(row.id)] || [])
         ),
+        advances: (advanceRows || []).map(normalizeCustomerAdvance),
       },
     });
   } catch (error: any) {
@@ -340,6 +464,7 @@ export const settleCustomerDue = async (
   res: Response
 ): Promise<void> => {
   await ensureSalesTables();
+  await ensureInventoryTable();
 
   const id = Number(req.params.id);
   const rawAmount = req.body.amount;
@@ -484,6 +609,7 @@ export const createCustomer = async (
 ): Promise<void> => {
   try {
     await ensureSalesTables();
+  await ensureInventoryTable();
 
     const { name, phone, email, company, address, notes } = req.body;
     if (!name || !String(name).trim()) {
@@ -535,6 +661,7 @@ export const updateCustomer = async (
 ): Promise<void> => {
   try {
     await ensureSalesTables();
+  await ensureInventoryTable();
 
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
@@ -592,6 +719,7 @@ export const deleteCustomer = async (
 ): Promise<void> => {
   try {
     await ensureSalesTables();
+  await ensureInventoryTable();
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ success: false, message: "Invalid customer ID" });
@@ -632,6 +760,7 @@ export const getSales = async (
 ): Promise<void> => {
   try {
     await ensureSalesTables();
+  await ensureInventoryTable();
 
     const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
     const status = typeof req.query.status === "string" ? req.query.status.trim() : "";
@@ -692,14 +821,41 @@ export const getSales = async (
     const itemsBySaleId: Record<number, any[]> = {};
 
     if (saleIds.length > 0) {
+      await ensureInventoryTable();
       const [itemRows]: any = await pool.query(
         `SELECT * FROM sale_items WHERE sale_id IN (?) ORDER BY id ASC`,
         [saleIds]
       );
+      const batchesByItemId: Record<number, any[]> = {};
+      try {
+        const [batchRows]: any = await pool.query(
+          `SELECT * FROM sale_item_batches WHERE sale_id IN (?) ORDER BY id ASC`,
+          [saleIds]
+        );
+        for (const b of batchRows || []) {
+          const siid = Number(b.sale_item_id);
+          if (!batchesByItemId[siid]) batchesByItemId[siid] = [];
+          batchesByItemId[siid].push({
+            id: Number(b.id),
+            batchNo: String(b.batch_no),
+            sourceType: String(b.batch_source_type || "purchase"),
+            purchaseInvoiceNo: b.purchase_invoice_no || null,
+            receivedDate: b.batch_received_date || null,
+            quantity: Number(b.quantity) || 0,
+            baseUnitCost: Number(b.base_unit_cost) || 0,
+            extraCostPerUnit: Number(b.extra_cost_per_unit) || 0,
+            unitCost: Number(b.unit_cost) || 0,
+            unitSellingPrice: Number(b.unit_selling_price) || 0,
+            lineCost: Number(b.line_cost) || 0,
+            lineRevenue: Number(b.line_revenue) || 0,
+            lineProfit: Number(b.line_profit) || 0,
+          });
+        }
+      } catch {}
       for (const item of itemRows || []) {
         const sid = Number(item.sale_id);
         if (!itemsBySaleId[sid]) itemsBySaleId[sid] = [];
-        itemsBySaleId[sid].push(normalizeSaleItem(item));
+        itemsBySaleId[sid].push(normalizeSaleItem(item, batchesByItemId[Number(item.id)] || []));
       }
     }
 
@@ -758,6 +914,7 @@ export const getSaleById = async (
 ): Promise<void> => {
   try {
     await ensureSalesTables();
+  await ensureInventoryTable();
     const id = Number(req.params.id);
     if (!Number.isFinite(id)) {
       res.status(400).json({ success: false, message: "Invalid sale ID" });
@@ -770,14 +927,46 @@ export const getSaleById = async (
       return;
     }
 
+    await ensureInventoryTable();
     const [itemRows]: any = await pool.query(
       "SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id ASC",
       [id]
     );
+    const batchesByItemId: Record<number, any[]> = {};
+    try {
+      const [batchRows]: any = await pool.query(
+        "SELECT * FROM sale_item_batches WHERE sale_id = ? ORDER BY id ASC",
+        [id]
+      );
+      for (const b of batchRows || []) {
+        const siid = Number(b.sale_item_id);
+        if (!batchesByItemId[siid]) batchesByItemId[siid] = [];
+        batchesByItemId[siid].push({
+          id: Number(b.id),
+          batchNo: String(b.batch_no),
+          sourceType: String(b.batch_source_type || "purchase"),
+          purchaseInvoiceNo: b.purchase_invoice_no || null,
+          receivedDate: b.batch_received_date || null,
+          quantity: Number(b.quantity) || 0,
+          baseUnitCost: Number(b.base_unit_cost) || 0,
+          extraCostPerUnit: Number(b.extra_cost_per_unit) || 0,
+          unitCost: Number(b.unit_cost) || 0,
+          unitSellingPrice: Number(b.unit_selling_price) || 0,
+          lineCost: Number(b.line_cost) || 0,
+          lineRevenue: Number(b.line_revenue) || 0,
+          lineProfit: Number(b.line_profit) || 0,
+        });
+      }
+    } catch {}
 
     res.json({
       success: true,
-      data: normalizeSale(saleRows[0], (itemRows || []).map(normalizeSaleItem)),
+      data: normalizeSale(
+        saleRows[0],
+        (itemRows || []).map((it: any) =>
+          normalizeSaleItem(it, batchesByItemId[Number(it.id)] || [])
+        )
+      ),
     });
   } catch (error: any) {
     console.error("getSaleById Error:", error);
@@ -794,6 +983,7 @@ export const createSale = async (
   res: Response
 ): Promise<void> => {
   await ensureSalesTables();
+  await ensureInventoryTable();
 
   const {
     customerId,
@@ -803,6 +993,8 @@ export const createSale = async (
     saleDiscountType,
     saleDiscountValue,
     paidAmount,
+    useAdvance,
+    advanceAmount,
     paymentMethod,
     notes,
   } = req.body;
@@ -914,6 +1106,7 @@ export const createSale = async (
       discountAmount: number;
       lineTotal: number;
       lineProfit: number;
+      fifoChunks: FifoDeductionChunk[];
     }> = [];
 
     for (const rawItem of items) {
@@ -934,6 +1127,8 @@ export const createSale = async (
         ? String(rawItem.category).trim()
         : null;
       let purchasePrice = 0;
+      let fifoCostTotal: number | null = null;
+      let fifoChunks: FifoDeductionChunk[] = [];
       let unitPrice = round2(Math.max(0, Number(rawItem.unitPrice) || 0));
 
       if (productId) {
@@ -963,7 +1158,8 @@ export const createSale = async (
         productTitle = prod.title;
         productSku = prod.sku || null;
         productCategory = prod.category || null;
-        purchasePrice = round2(Number(prod.purchase_price) || 0);
+        const fallbackBuyPrice = round2(Number(prod.purchase_price) || 0);
+        // Latest selling price applies to ALL active batches by default (cashier can still override)
         if (rawItem.unitPrice === undefined || rawItem.unitPrice === null || rawItem.unitPrice === "") {
           unitPrice = round2(
             Number(prod.selling_price) > 0 ? Number(prod.selling_price) : Number(prod.price) || 0
@@ -971,10 +1167,22 @@ export const createSale = async (
         }
 
         if (!prod.is_upcoming) {
+          const fifo = await deductFifoBatches(
+            connection,
+            productId,
+            qty,
+            fallbackBuyPrice
+          );
+          fifoCostTotal = fifo.totalCost;
+          purchasePrice = fifo.weightedUnitCost;
+          fifoChunks = fifo.chunks;
+
           await connection.query(
             "UPDATE inventory_items SET stock = GREATEST(stock - ?, 0) WHERE id = ?",
             [qty, productId]
           );
+        } else {
+          purchasePrice = fallbackBuyPrice;
         }
       } else if (!productTitle) {
         await connection.rollback();
@@ -994,7 +1202,7 @@ export const createSale = async (
           ? round2(Math.min(lineGross, (lineGross * Math.min(100, discVal)) / 100))
           : round2(Math.min(lineGross, discVal));
       const lineTotal = round2(Math.max(0, lineGross - discAmount));
-      const lineCost = round2(purchasePrice * qty);
+      const lineCost = fifoCostTotal !== null ? round2(fifoCostTotal) : round2(purchasePrice * qty);
       const lineProfit = round2(lineTotal - lineCost);
 
       grossTotal = round2(grossTotal + lineGross);
@@ -1014,6 +1222,7 @@ export const createSale = async (
         discountAmount: discAmount,
         lineTotal,
         lineProfit,
+        fifoChunks,
       });
     }
 
@@ -1034,11 +1243,33 @@ export const createSale = async (
     const netTotal = round2(Math.max(0, afterLineDiscounts - saleDiscountAmount));
     const totalProfit = round2(netTotal - totalCost);
 
+    // Auto-apply Customer Advance if requested & available
+    let appliedAdvanceAmount = 0;
+    if (useAdvance && resolvedCustomer.id) {
+      const [advRows]: any = await connection.query(
+        `SELECT
+          COALESCE(SUM(CASE WHEN entry_type = 'deposit' THEN amount ELSE 0 END), 0) AS deposited,
+          COALESCE(SUM(CASE WHEN entry_type = 'applied' THEN amount ELSE 0 END), 0) AS used
+         FROM customer_advances WHERE customer_id = ? FOR UPDATE`,
+        [resolvedCustomer.id]
+      );
+      const availAdv = round2(
+        Math.max(0, (Number(advRows?.[0]?.deposited) || 0) - (Number(advRows?.[0]?.used) || 0))
+      );
+      const reqAdv =
+        advanceAmount !== undefined && advanceAmount !== null && advanceAmount !== ""
+          ? Math.max(0, Number(advanceAmount) || 0)
+          : availAdv;
+      appliedAdvanceAmount = round2(Math.min(netTotal, availAdv, reqAdv));
+    }
+
+    const remainingAfterAdvance = round2(Math.max(0, netTotal - appliedAdvanceAmount));
     const rawPaid =
       paidAmount === undefined || paidAmount === null || paidAmount === ""
-        ? netTotal
+        ? remainingAfterAdvance
         : Math.max(0, Number(paidAmount) || 0);
-    const finalPaid = round2(Math.min(netTotal, rawPaid));
+    const cashPaidNow = round2(Math.min(remainingAfterAdvance, rawPaid));
+    const finalPaid = round2(Math.min(netTotal, cashPaidNow + appliedAdvanceAmount));
     const dueAmount = round2(Math.max(0, netTotal - finalPaid));
 
     const paymentStatus: "paid" | "partial" | "due" =
@@ -1101,8 +1332,29 @@ export const createSale = async (
 
     const saleId = Number(saleResult.insertId);
 
-    for (const item of computedItems) {
+    if (appliedAdvanceAmount > 0) {
+      const advNo = await generateCustomerAdvanceNo(connection);
       await connection.query(
+        `INSERT INTO customer_advances
+          (advance_no, customer_id, entry_type, amount, applied_sale_id, applied_invoice_no, advance_date, payment_method, reference_no, notes, recorded_by, recorded_by_name)
+         VALUES (?, ?, 'applied', ?, ?, ?, ?, 'advance', ?, ?, ?, ?)`,
+        [
+          advNo,
+          resolvedCustomer.id,
+          appliedAdvanceAmount.toFixed(2),
+          saleId,
+          invoiceNo,
+          cleanDate,
+          invoiceNo,
+          `Auto-applied advance to Sale Invoice #${invoiceNo}`,
+          req.user?.id || null,
+          req.user?.name || "Admin",
+        ]
+      );
+    }
+
+    for (const item of computedItems) {
+      const [siRes]: any = await connection.query(
         `INSERT INTO sale_items
           (sale_id, product_id, product_title, product_sku, product_category, purchase_price, unit_price, quantity,
            discount_type, discount_value, discount_amount, line_total, line_profit)
@@ -1123,6 +1375,49 @@ export const createSale = async (
           item.lineProfit.toFixed(2),
         ]
       );
+      const saleItemId = Number(siRes.insertId);
+
+      // Persist complete A-to-Z FIFO batch audit log for Profit & Loss breakdown
+      if (item.fifoChunks.length > 0 && item.quantity > 0) {
+        const netUnitSell = round2(item.lineTotal / item.quantity);
+        let assignedRev = 0;
+        for (let idx = 0; idx < item.fifoChunks.length; idx++) {
+          const ch = item.fifoChunks[idx];
+          const isLast = idx === item.fifoChunks.length - 1;
+          const chunkRev = isLast
+            ? round2(item.lineTotal - assignedRev)
+            : round2(netUnitSell * ch.quantity);
+          assignedRev = round2(assignedRev + chunkRev);
+          const chunkProfit = round2(chunkRev - ch.lineCost);
+
+          await connection.query(
+            `INSERT INTO sale_item_batches (
+              sale_id, sale_item_id, inventory_item_id, batch_id, batch_no,
+              batch_source_type, purchase_invoice_no, batch_received_date,
+              quantity, base_unit_cost, extra_cost_per_unit, unit_cost,
+              unit_selling_price, line_cost, line_revenue, line_profit
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              saleId,
+              saleItemId,
+              item.productId,
+              ch.batchId,
+              ch.batchNo,
+              ch.sourceType,
+              ch.purchaseInvoiceNo,
+              ch.receivedDate,
+              ch.quantity,
+              ch.baseUnitCost.toFixed(2),
+              ch.extraCostPerUnit.toFixed(2),
+              ch.unitCost.toFixed(2),
+              netUnitSell.toFixed(2),
+              ch.lineCost.toFixed(2),
+              chunkRev.toFixed(2),
+              chunkProfit.toFixed(2),
+            ]
+          );
+        }
+      }
     }
 
     await connection.commit();
@@ -1134,6 +1429,30 @@ export const createSale = async (
       "SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id ASC",
       [saleId]
     );
+    const [createdBatchRows]: any = await pool.query(
+      "SELECT * FROM sale_item_batches WHERE sale_id = ? ORDER BY id ASC",
+      [saleId]
+    );
+    const createdBatchesByItem: Record<number, any[]> = {};
+    for (const b of createdBatchRows || []) {
+      const siid = Number(b.sale_item_id);
+      if (!createdBatchesByItem[siid]) createdBatchesByItem[siid] = [];
+      createdBatchesByItem[siid].push({
+        id: Number(b.id),
+        batchNo: String(b.batch_no),
+        sourceType: String(b.batch_source_type || "purchase"),
+        purchaseInvoiceNo: b.purchase_invoice_no || null,
+        receivedDate: b.batch_received_date || null,
+        quantity: Number(b.quantity) || 0,
+        baseUnitCost: Number(b.base_unit_cost) || 0,
+        extraCostPerUnit: Number(b.extra_cost_per_unit) || 0,
+        unitCost: Number(b.unit_cost) || 0,
+        unitSellingPrice: Number(b.unit_selling_price) || 0,
+        lineCost: Number(b.line_cost) || 0,
+        lineRevenue: Number(b.line_revenue) || 0,
+        lineProfit: Number(b.line_profit) || 0,
+      });
+    }
 
     try {
       await db.insert(activityLogs).values({
@@ -1150,7 +1469,9 @@ export const createSale = async (
       message: `Sale ${invoiceNo} completed successfully.`,
       data: normalizeSale(
         createdSaleRows[0],
-        (createdItemRows || []).map(normalizeSaleItem)
+        (createdItemRows || []).map((it: any) =>
+          normalizeSaleItem(it, createdBatchesByItem[Number(it.id)] || [])
+        )
       ),
     });
   } catch (error: any) {
@@ -1173,6 +1494,7 @@ export const collectSaleDue = async (
   res: Response
 ): Promise<void> => {
   await ensureSalesTables();
+  await ensureInventoryTable();
 
   const id = Number(req.params.id);
   const amount = round2(Number(req.body.amount) || 0);
@@ -1254,6 +1576,7 @@ export const deleteSale = async (
   res: Response
 ): Promise<void> => {
   await ensureSalesTables();
+  await ensureInventoryTable();
 
   const id = Number(req.params.id);
   const restoreStock = req.query.restoreStock !== "false";
@@ -1289,6 +1612,7 @@ export const deleteSale = async (
       }
     }
 
+    await connection.query("DELETE FROM customer_advances WHERE applied_sale_id = ?", [id]);
     await connection.query("DELETE FROM sale_items WHERE sale_id = ?", [id]);
     await connection.query("DELETE FROM sales WHERE id = ?", [id]);
     await connection.commit();
@@ -1314,6 +1638,247 @@ export const deleteSale = async (
       message: "Failed to delete sale",
       error: error.message,
     });
+  } finally {
+    connection.release();
+  }
+};
+
+// ==========================================
+// CUSTOMER ADVANCES CRUD
+// ==========================================
+
+export const createCustomerAdvance = async (
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> => {
+  await ensureSalesTables();
+  const customerId = Number(req.params.id);
+  if (!Number.isFinite(customerId)) {
+    res.status(400).json({ success: false, message: "Invalid customer ID" });
+    return;
+  }
+
+  const amount = round2(Math.max(0, Number(req.body?.amount) || 0));
+  if (amount <= 0) {
+    res.status(400).json({ success: false, message: "Advance amount must be greater than 0." });
+    return;
+  }
+
+  const rawDate = String(req.body?.advanceDate || "").trim();
+  const advanceDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+    ? rawDate
+    : new Date().toISOString().slice(0, 10);
+  const rawMethod = String(req.body?.paymentMethod || "cash");
+  const method = (ALLOWED_PAYMENT_METHODS as readonly string[]).includes(rawMethod)
+    ? rawMethod
+    : "cash";
+
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [custRows]: any = await connection.query(
+      "SELECT id, name FROM customers WHERE id = ? LIMIT 1",
+      [customerId]
+    );
+    if (!custRows || custRows.length === 0) {
+      await connection.rollback();
+      res.status(404).json({ success: false, message: "Customer not found." });
+      return;
+    }
+
+    const advanceNo = await generateCustomerAdvanceNo(connection);
+    const [result]: any = await connection.query(
+      `INSERT INTO customer_advances
+        (advance_no, customer_id, entry_type, amount, advance_date, payment_method, reference_no, notes, recorded_by, recorded_by_name)
+       VALUES (?, ?, 'deposit', ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        advanceNo,
+        customerId,
+        amount.toFixed(2),
+        advanceDate,
+        method,
+        req.body?.referenceNo ? String(req.body.referenceNo).trim() : null,
+        req.body?.notes ? String(req.body.notes).trim() : null,
+        req.user?.id || null,
+        req.user?.name || "Admin",
+      ]
+    );
+    await connection.commit();
+
+    const [created]: any = await pool.query(
+      "SELECT * FROM customer_advances WHERE id = ? LIMIT 1",
+      [result.insertId]
+    );
+    res.status(201).json({
+      success: true,
+      message: `Advance #${advanceNo} of ৳${amount.toLocaleString("en-BD")} recorded from ${custRows[0].name}.`,
+      data: normalizeCustomerAdvance(created[0]),
+    });
+  } catch (error: any) {
+    await connection.rollback();
+    console.error("createCustomerAdvance Error:", error);
+    res.status(500).json({ success: false, message: "Failed to save advance", error: error.message });
+  } finally {
+    connection.release();
+  }
+};
+
+export const updateCustomerAdvance = async (
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> => {
+  await ensureSalesTables();
+  const advanceId = Number(req.params.advanceId);
+  if (!Number.isFinite(advanceId)) {
+    res.status(400).json({ success: false, message: "Invalid advance ID" });
+    return;
+  }
+
+  const amount = round2(Math.max(0, Number(req.body?.amount) || 0));
+  if (amount <= 0) {
+    res.status(400).json({ success: false, message: "Advance amount must be greater than 0." });
+    return;
+  }
+
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows]: any = await connection.query(
+      "SELECT * FROM customer_advances WHERE id = ? FOR UPDATE",
+      [advanceId]
+    );
+    if (!rows || rows.length === 0) {
+      await connection.rollback();
+      res.status(404).json({ success: false, message: "Advance record not found." });
+      return;
+    }
+    const existing = rows[0];
+    if (existing.entry_type !== "deposit") {
+      await connection.rollback();
+      res.status(400).json({
+        success: false,
+        message: "Applied advance entries are linked to Sale Invoices and cannot be edited directly.",
+      });
+      return;
+    }
+
+    const [balRows]: any = await connection.query(
+      `SELECT
+        COALESCE(SUM(CASE WHEN entry_type = 'deposit' AND id != ? THEN amount ELSE 0 END), 0) AS otherDeposits,
+        COALESCE(SUM(CASE WHEN entry_type = 'applied' THEN amount ELSE 0 END), 0) AS used
+       FROM customer_advances WHERE customer_id = ? FOR UPDATE`,
+      [advanceId, Number(existing.customer_id)]
+    );
+    const otherDeposits = round2(Number(balRows?.[0]?.otherDeposits) || 0);
+    const used = round2(Number(balRows?.[0]?.used) || 0);
+    if (otherDeposits + amount < used - 0.005) {
+      await connection.rollback();
+      res.status(400).json({
+        success: false,
+        message: `Cannot reduce below already-used advance (৳${used.toLocaleString("en-BD")}). Minimum allowed: ৳${Math.max(0, round2(used - otherDeposits)).toLocaleString("en-BD")}.`,
+      });
+      return;
+    }
+
+    const rawDate = String(req.body?.advanceDate || "").trim();
+    const advanceDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+      ? rawDate
+      : String(existing.advance_date).slice(0, 10);
+    const rawMethod = String(req.body?.paymentMethod || existing.payment_method || "cash");
+    const method = (ALLOWED_PAYMENT_METHODS as readonly string[]).includes(rawMethod)
+      ? rawMethod
+      : "cash";
+
+    await connection.query(
+      `UPDATE customer_advances
+       SET amount = ?, advance_date = ?, payment_method = ?, reference_no = ?, notes = ?
+       WHERE id = ?`,
+      [
+        amount.toFixed(2),
+        advanceDate,
+        method,
+        req.body?.referenceNo !== undefined ? (String(req.body.referenceNo || "").trim() || null) : existing.reference_no,
+        req.body?.notes !== undefined ? (String(req.body.notes || "").trim() || null) : existing.notes,
+        advanceId,
+      ]
+    );
+    await connection.commit();
+
+    const [updated]: any = await pool.query(
+      "SELECT * FROM customer_advances WHERE id = ? LIMIT 1",
+      [advanceId]
+    );
+    res.json({
+      success: true,
+      message: `Advance #${existing.advance_no} updated.`,
+      data: normalizeCustomerAdvance(updated[0]),
+    });
+  } catch (error: any) {
+    await connection.rollback();
+    console.error("updateCustomerAdvance Error:", error);
+    res.status(500).json({ success: false, message: "Failed to update advance", error: error.message });
+  } finally {
+    connection.release();
+  }
+};
+
+export const deleteCustomerAdvance = async (
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> => {
+  await ensureSalesTables();
+  const advanceId = Number(req.params.advanceId);
+  if (!Number.isFinite(advanceId)) {
+    res.status(400).json({ success: false, message: "Invalid advance ID" });
+    return;
+  }
+
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows]: any = await connection.query(
+      "SELECT * FROM customer_advances WHERE id = ? FOR UPDATE",
+      [advanceId]
+    );
+    if (!rows || rows.length === 0) {
+      await connection.rollback();
+      res.status(404).json({ success: false, message: "Advance record not found." });
+      return;
+    }
+    const existing = rows[0];
+    if (existing.entry_type !== "deposit") {
+      await connection.rollback();
+      res.status(400).json({
+        success: false,
+        message: "Applied advance entries are linked to Sale Invoices. Delete the invoice to restore it.",
+      });
+      return;
+    }
+
+    const [balRows]: any = await connection.query(
+      `SELECT
+        COALESCE(SUM(CASE WHEN entry_type = 'deposit' AND id != ? THEN amount ELSE 0 END), 0) AS otherDeposits,
+        COALESCE(SUM(CASE WHEN entry_type = 'applied' THEN amount ELSE 0 END), 0) AS used
+       FROM customer_advances WHERE customer_id = ? FOR UPDATE`,
+      [advanceId, Number(existing.customer_id)]
+    );
+    const otherDeposits = round2(Number(balRows?.[0]?.otherDeposits) || 0);
+    const used = round2(Number(balRows?.[0]?.used) || 0);
+    if (otherDeposits < used - 0.005) {
+      await connection.rollback();
+      res.status(400).json({
+        success: false,
+        message: `Cannot delete because ৳${used.toLocaleString("en-BD")} of this customer's advance has already been applied to Sale Invoices.`,
+      });
+      return;
+    }
+
+    await connection.query("DELETE FROM customer_advances WHERE id = ?", [advanceId]);
+    await connection.commit();
+    res.json({ success: true, message: `Advance #${existing.advance_no} deleted.` });
+  } catch (error: any) {
+    await connection.rollback();
+    res.status(500).json({ success: false, message: "Failed to delete advance", error: error.message });
   } finally {
     connection.release();
   }
