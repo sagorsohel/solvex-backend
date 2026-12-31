@@ -11,6 +11,7 @@ import { ensureBankTables } from "./bank.controller.js";
 import { ensureBranchTables } from "./branch.controller.js";
 import { ensureInventoryTable } from "./inventory.controller.js";
 import { ensureBalanceTable } from "./balance.controller.js";
+import { ensureAssetsTable } from "./asset.controller.js";
 
 const round2 = (n: number) => Math.round(((Number(n) || 0) + Number.EPSILON) * 100) / 100;
 
@@ -65,6 +66,7 @@ export const getFullFinancialReport = async (
       ensureBranchTables(),
       ensureInventoryTable(),
       ensureBalanceTable(),
+      ensureAssetsTable(),
     ]);
 
     const rawStart = typeof req.query.startDate === "string" ? req.query.startDate.trim() : "";
@@ -519,9 +521,66 @@ export const getFullFinancialReport = async (
     const grossMarginPct = salesRevenue > 0 ? round2((grossProductProfit / salesRevenue) * 100) : 0;
     const netMarginPct = salesRevenue > 0 ? round2((netProfit / salesRevenue) * 100) : 0;
 
+    // Live Assets, Supplier/Customer Advances, and Customer Opening Due
+    let customerOpeningDue = 0;
+    try {
+      const [odRows]: any = await pool.query(`
+        SELECT COALESCE(SUM(GREATEST(opening_due - opening_due_paid, 0)), 0) AS totalOpeningDue
+        FROM customers
+      `);
+      customerOpeningDue = round2(Number(odRows?.[0]?.totalOpeningDue) || 0);
+    } catch {}
+
+    let supplierAdvanceBalance = 0;
+    let supplierAdvanceDeposited = 0;
+    let supplierAdvanceUsed = 0;
+    try {
+      const [saRows]: any = await pool.query(`
+        SELECT
+          COALESCE(SUM(CASE WHEN entry_type = 'deposit' THEN amount ELSE 0 END), 0) AS deposited,
+          COALESCE(SUM(CASE WHEN entry_type = 'applied' THEN amount ELSE 0 END), 0) AS used
+        FROM supplier_advances
+      `);
+      supplierAdvanceDeposited = round2(Number(saRows?.[0]?.deposited) || 0);
+      supplierAdvanceUsed = round2(Number(saRows?.[0]?.used) || 0);
+      supplierAdvanceBalance = round2(Math.max(0, supplierAdvanceDeposited - supplierAdvanceUsed));
+    } catch {}
+
+    let customerAdvanceBalance = 0;
+    let customerAdvanceDeposited = 0;
+    let customerAdvanceUsed = 0;
+    try {
+      const [caRows]: any = await pool.query(`
+        SELECT
+          COALESCE(SUM(CASE WHEN entry_type = 'deposit' THEN amount ELSE 0 END), 0) AS deposited,
+          COALESCE(SUM(CASE WHEN entry_type = 'applied' THEN amount ELSE 0 END), 0) AS used
+        FROM customer_advances
+      `);
+      customerAdvanceDeposited = round2(Number(caRows?.[0]?.deposited) || 0);
+      customerAdvanceUsed = round2(Number(caRows?.[0]?.used) || 0);
+      customerAdvanceBalance = round2(Math.max(0, customerAdvanceDeposited - customerAdvanceUsed));
+    } catch {}
+
+    let businessAssetsCount = 0;
+    let businessAssetsPurchaseValue = 0;
+    let businessAssetsCurrentValue = 0;
+    try {
+      const [astRows]: any = await pool.query(`
+        SELECT
+          COUNT(*) AS totalCount,
+          COALESCE(SUM(CASE WHEN status = 'active' THEN purchase_value ELSE 0 END), 0) AS activePurchaseValue,
+          COALESCE(SUM(CASE WHEN status = 'active' THEN current_value ELSE 0 END), 0) AS activeCurrentValue
+        FROM business_assets
+      `);
+      businessAssetsCount = Number(astRows?.[0]?.totalCount) || 0;
+      businessAssetsPurchaseValue = round2(Number(astRows?.[0]?.activePurchaseValue) || 0);
+      businessAssetsCurrentValue = round2(Number(astRows?.[0]?.activeCurrentValue) || 0);
+    } catch {}
+
     // Live Assets & Liabilities
     const totalBankBalance = round2(Number(bankSummaryRows?.[0]?.totalBankBalance) || 0);
-    const totalCustomerDue = round2(Number(customerLiveRows?.[0]?.totalCustomerDue) || 0);
+    const totalCustomerSalesDue = round2(Number(customerLiveRows?.[0]?.totalCustomerDue) || 0);
+    const totalCustomerDue = round2(totalCustomerSalesDue + customerOpeningDue);
     const totalReturnRefundDue = round2(Number(prRefundDueRows?.[0]?.totalRefundDue) || 0);
     const totalReceivables = round2(totalCustomerDue + totalReturnRefundDue);
 
@@ -530,13 +589,38 @@ export const getFullFinancialReport = async (
     const totalUnpaidExpenses = round2(Number(expLiveUnpaidRows?.[0]?.totalUnpaid) || 0);
     const totalLoanDue = round2(Number(loanLiveRows?.[0]?.totalLoanDue) || 0);
     const totalLiabilities = round2(
-      totalSupplierDue + totalServiceProviderDue + totalUnpaidExpenses + totalLoanDue
+      totalSupplierDue +
+        totalServiceProviderDue +
+        totalUnpaidExpenses +
+        totalLoanDue +
+        customerAdvanceBalance
     );
 
     const totalAssets = round2(
-      currentFundBalance + totalBankBalance + combinedStockCost + totalReceivables
+      currentFundBalance +
+        totalBankBalance +
+        combinedStockCost +
+        totalReceivables +
+        supplierAdvanceBalance +
+        businessAssetsPurchaseValue
     );
     const netBusinessValue = round2(totalAssets - totalLiabilities);
+
+    // User's Requested Total Balance vs Expenses => Profit / Loss Calculation:
+    // Total Balance = Fund + Bank Loan Taken + Supplier Advance + Customer Due + Assets + Inventory Stock
+    // Profit / Loss = Total Balance - (Operating Expenses + Service/Extra Costs + Loan Interest Paid)
+    const fundAddedTotal = round2(Number(fundLiveRows?.[0]?.totalAdded) || 0);
+    const totalPrincipalTaken = round2(Number(loanLiveRows?.[0]?.totalPrincipalTaken) || 0);
+    const totalPoolBalance = round2(
+      currentFundBalance +
+        totalPrincipalTaken +
+        supplierAdvanceBalance +
+        totalCustomerDue +
+        businessAssetsPurchaseValue +
+        combinedStockCost
+    );
+    const totalAllExpenses = round2(totalDeductions);
+    const poolProfitOrLoss = round2(totalPoolBalance - totalAllExpenses);
 
     // Shareholders totals & profit share split (if Net Profit > 0)
     let shTotalPercent = 0;
@@ -666,11 +750,16 @@ export const getFullFinancialReport = async (
         receivables: {
           totalReceivables,
           customerDue: totalCustomerDue,
+          customerSalesDue: totalCustomerSalesDue,
+          customerOpeningDue,
           customerOpenInvoices: Number(customerLiveRows?.[0]?.openInvoices) || 0,
           totalCustomers: Number(customerCountRows?.[0]?.cnt) || 0,
           returnRefundDue: totalReturnRefundDue,
           returnOpenCount: Number(prRefundDueRows?.[0]?.openReturns) || 0,
           shareholderCapitalDue: shTotalDue,
+          supplierAdvanceBalance,
+          supplierAdvanceDeposited,
+          supplierAdvanceUsed,
           customersList: (customersWithDue || []).map((c: any) => ({
             customerId: Number(c.customerId),
             customerCode: c.customerCode,
@@ -704,6 +793,9 @@ export const getFullFinancialReport = async (
           unpaidExpenses: totalUnpaidExpenses,
           unpaidExpensesCount: Number(expLiveUnpaidRows?.[0]?.count) || 0,
           bankLoanDue: totalLoanDue,
+          customerAdvanceBalance,
+          customerAdvanceDeposited,
+          customerAdvanceUsed,
           suppliersList: (suppliersWithDue || []).map((s: any) => ({
             supplierId: Number(s.supplierId),
             supplierCode: s.supplierCode,
@@ -779,6 +871,29 @@ export const getFullFinancialReport = async (
           inventoryCostValue: combinedStockCost,
           inventorySellingValue: combinedStockSell,
           receivables: totalReceivables,
+          fixedAssetsValue: businessAssetsPurchaseValue,
+          fixedAssetsCurrentValue: businessAssetsCurrentValue,
+          fixedAssetsCount: businessAssetsCount,
+          supplierAdvanceBalance,
+          customerAdvanceBalance,
+        },
+        capitalPool: {
+          fundAdded: fundAddedTotal,
+          fundCurrentBalance: currentFundBalance,
+          bankLoansTaken: totalPrincipalTaken,
+          supplierAdvance: supplierAdvanceBalance,
+          customerDue: totalCustomerDue,
+          customerSalesDue: totalCustomerSalesDue,
+          customerOpeningDue,
+          assetsValue: businessAssetsPurchaseValue,
+          stockValue: combinedStockCost,
+          totalBalance: totalPoolBalance,
+          operatingExpenses: totalOperatingExpenses,
+          serviceAndExtraCost: effectiveServiceAndExtraCost,
+          loanInterestPaid,
+          totalExpenses: totalAllExpenses,
+          profitOrLoss: poolProfitOrLoss,
+          customerAdvanceBalance,
         },
         breakdowns: {
           expensesByCategory: (expByCategory || []).map((e: any) => ({

@@ -44,6 +44,27 @@ export const ensureSalesTables = async (): Promise<void> => {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
 
+    // Safe additive migration for Customer Initial / Opening Due
+    try {
+      const dbName = process.env.DB_NAME || "solvex_db";
+      const [custCols]: any = await pool.query(
+        `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'customers'`,
+        [dbName]
+      );
+      const custColNames = new Set((custCols || []).map((c: any) => String(c.COLUMN_NAME).toLowerCase()));
+      if (!custColNames.has("opening_due")) {
+        await pool.query("ALTER TABLE customers ADD COLUMN opening_due DECIMAL(12, 2) NOT NULL DEFAULT 0.00 AFTER notes");
+      }
+      if (!custColNames.has("opening_due_paid")) {
+        await pool.query("ALTER TABLE customers ADD COLUMN opening_due_paid DECIMAL(12, 2) NOT NULL DEFAULT 0.00 AFTER opening_due");
+      }
+      if (!custColNames.has("opening_due_note")) {
+        await pool.query("ALTER TABLE customers ADD COLUMN opening_due_note VARCHAR(255) NULL AFTER opening_due_paid");
+      }
+    } catch (migErr: any) {
+      console.warn("Customer opening_due migration warning:", migErr?.message);
+    }
+
     await pool.query(`
       CREATE TABLE IF NOT EXISTS sales (
         id INT AUTO_INCREMENT PRIMARY KEY,
@@ -215,7 +236,11 @@ const generateCustomerAdvanceNo = async (
 };
 
 const normalizeCustomer = (row: any) => {
-  const totalDue = row.total_due !== undefined ? Number(row.total_due) || 0 : 0;
+  const salesDue = row.total_due !== undefined ? Number(row.total_due) || 0 : 0;
+  const openingDue = round2(Math.max(0, Number(row.opening_due) || 0));
+  const openingDuePaid = round2(Math.max(0, Number(row.opening_due_paid) || 0));
+  const openingDueRemaining = round2(Math.max(0, openingDue - openingDuePaid));
+  const totalDue = round2(salesDue + openingDueRemaining);
   const advDeposited = Number(row.advance_deposited) || 0;
   const advUsed = Number(row.advance_used) || 0;
   const advanceBalance = round2(Math.max(0, advDeposited - advUsed));
@@ -228,10 +253,15 @@ const normalizeCustomer = (row: any) => {
     company: row.company || null,
     address: row.address || null,
     notes: row.notes || null,
+    openingDue,
+    openingDuePaid,
+    openingDueRemaining,
+    openingDueNote: row.opening_due_note || null,
+    salesDue: round2(salesDue),
     totalOrders: row.total_orders !== undefined ? Number(row.total_orders) || 0 : undefined,
     totalSpent: row.total_spent !== undefined ? Number(row.total_spent) || 0 : undefined,
     totalPaid: row.total_paid !== undefined ? Number(row.total_paid) || 0 : undefined,
-    totalDue: row.total_due !== undefined ? totalDue : undefined,
+    totalDue: row.total_due !== undefined ? totalDue : openingDueRemaining,
     totalAdvanceDeposited: round2(advDeposited),
     totalAdvanceUsed: round2(advUsed),
     advanceBalance,
@@ -497,18 +527,24 @@ export const settleCustomerDue = async (
       [id]
     );
 
-    if (!openSales || openSales.length === 0) {
+    const cust = custRows[0];
+    const openingDueVal = round2(Math.max(0, Number(cust.opening_due) || 0));
+    const openingDuePaidVal = round2(Math.max(0, Number(cust.opening_due_paid) || 0));
+    const openingDueRem = round2(Math.max(0, openingDueVal - openingDuePaidVal));
+
+    const totalInvoiceDue = round2(
+      (openSales || []).reduce((sum: number, s: any) => sum + (Number(s.due_amount) || 0), 0)
+    );
+    const totalOpenDue = round2(openingDueRem + totalInvoiceDue);
+
+    if (totalOpenDue <= 0) {
       await connection.rollback();
       res.status(400).json({
         success: false,
-        message: "This customer has no pending due invoices.",
+        message: "This customer has no pending due.",
       });
       return;
     }
-
-    const totalOpenDue = round2(
-      openSales.reduce((sum: number, s: any) => sum + (Number(s.due_amount) || 0), 0)
-    );
 
     const requestedAmount =
       rawAmount === undefined || rawAmount === null || rawAmount === ""
@@ -534,7 +570,26 @@ export const settleCustomerDue = async (
       newStatus: "paid" | "partial" | "due";
     }> = [];
 
-    for (const sale of openSales) {
+    // 1st priority: settle Initial / Opening Due (oldest debt!)
+    if (openingDueRem > 0 && remaining > 0) {
+      const applyOpening = round2(Math.min(openingDueRem, remaining));
+      const newOpeningPaid = round2(openingDuePaidVal + applyOpening);
+      const newOpeningRem = round2(Math.max(0, openingDueVal - newOpeningPaid));
+      await connection.query(
+        "UPDATE customers SET opening_due_paid = ?, updated_at = NOW() WHERE id = ?",
+        [newOpeningPaid.toFixed(2), id]
+      );
+      allocations.push({
+        saleId: 0,
+        invoiceNo: "OPENING-DUE",
+        applied: applyOpening,
+        newDue: newOpeningRem,
+        newStatus: newOpeningRem <= 0 ? "paid" : "partial",
+      });
+      remaining = round2(Math.max(0, remaining - applyOpening));
+    }
+
+    for (const sale of openSales || []) {
       if (remaining <= 0) break;
       const saleDue = round2(Number(sale.due_amount) || 0);
       if (saleDue <= 0) continue;
@@ -611,7 +666,7 @@ export const createCustomer = async (
     await ensureSalesTables();
   await ensureInventoryTable();
 
-    const { name, phone, email, company, address, notes } = req.body;
+    const { name, phone, email, company, address, notes, openingDue, openingDueNote } = req.body;
     if (!name || !String(name).trim()) {
       res.status(400).json({ success: false, message: "Customer name is required." });
       return;
@@ -621,10 +676,11 @@ export const createCustomer = async (
       return;
     }
 
+    const cleanOpeningDue = round2(Math.max(0, Number(openingDue) || 0));
     const code = await generateNextCode(pool, "customers", "customer_code", "CUST");
     const [result]: any = await pool.query(
-      `INSERT INTO customers (customer_code, name, phone, email, company, address, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO customers (customer_code, name, phone, email, company, address, notes, opening_due, opening_due_paid, opening_due_note)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
       [
         code,
         String(name).trim(),
@@ -633,6 +689,8 @@ export const createCustomer = async (
         company ? String(company).trim() : null,
         address ? String(address).trim() : null,
         notes ? String(notes).trim() : null,
+        cleanOpeningDue.toFixed(2),
+        openingDueNote ? String(openingDueNote).trim() : null,
       ]
     );
 
@@ -669,7 +727,7 @@ export const updateCustomer = async (
       return;
     }
 
-    const { name, phone, email, company, address, notes } = req.body;
+    const { name, phone, email, company, address, notes, openingDue, openingDueNote } = req.body;
     if (!name || !String(name).trim() || !phone || !String(phone).trim()) {
       res.status(400).json({
         success: false,
@@ -678,8 +736,32 @@ export const updateCustomer = async (
       return;
     }
 
+    const [existingRows]: any = await pool.query(
+      "SELECT opening_due, opening_due_paid, opening_due_note FROM customers WHERE id = ? LIMIT 1",
+      [id]
+    );
+    if (!existingRows || existingRows.length === 0) {
+      res.status(404).json({ success: false, message: "Customer not found" });
+      return;
+    }
+    const existing = existingRows[0];
+    const nextOpeningDue =
+      openingDue !== undefined && openingDue !== null && openingDue !== ""
+        ? round2(Math.max(0, Number(openingDue) || 0))
+        : round2(Math.max(0, Number(existing.opening_due) || 0));
+    const currentOpeningPaid = round2(Math.max(0, Number(existing.opening_due_paid) || 0));
+    const nextOpeningPaid = round2(Math.min(nextOpeningDue, currentOpeningPaid));
+    const nextOpeningNote =
+      openingDueNote !== undefined
+        ? openingDueNote
+          ? String(openingDueNote).trim()
+          : null
+        : existing.opening_due_note;
+
     const [result]: any = await pool.query(
-      `UPDATE customers SET name = ?, phone = ?, email = ?, company = ?, address = ?, notes = ?, updated_at = NOW()
+      `UPDATE customers
+       SET name = ?, phone = ?, email = ?, company = ?, address = ?, notes = ?,
+           opening_due = ?, opening_due_paid = ?, opening_due_note = ?, updated_at = NOW()
        WHERE id = ?`,
       [
         String(name).trim(),
@@ -688,6 +770,9 @@ export const updateCustomer = async (
         company ? String(company).trim() : null,
         address ? String(address).trim() : null,
         notes ? String(notes).trim() : null,
+        nextOpeningDue.toFixed(2),
+        nextOpeningPaid.toFixed(2),
+        nextOpeningNote,
         id,
       ]
     );
