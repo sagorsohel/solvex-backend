@@ -47,6 +47,7 @@ import financialReportRoutes from "./routes/financial-report.routes.js";
 import periodClosingRoutes from "./routes/period-closing.routes.js";
 import accountingSettingsRoutes from "./routes/accounting-settings.routes.js";
 import assetRoutes from "./routes/asset.routes.js";
+import shareholderPortalRoutes from "./routes/shareholder-portal.routes.js";
 import { testDbConnection, pool } from "./db/index.js";
 import { ensureProductsColumns } from "./controllers/product.controller.js";
 import { ensureBlogTable } from "./controllers/blog.controller.js";
@@ -206,6 +207,7 @@ app.use("/api/financial-report", financialReportRoutes);
 app.use("/api/profit-distribution", periodClosingRoutes);
 app.use("/api/accounting-settings", accountingSettingsRoutes);
 app.use("/api/assets", assetRoutes);
+app.use("/api/shareholder-portal", shareholderPortalRoutes);
 
 
 // 404 Handler

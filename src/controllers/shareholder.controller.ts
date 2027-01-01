@@ -1,4 +1,5 @@
 import { Response } from "express";
+import bcrypt from "bcryptjs";
 import { AuthenticatedRequest } from "../middleware/auth.js";
 import { pool } from "../db/index.js";
 
@@ -112,6 +113,24 @@ export const ensureShareholderTables = async (): Promise<void> => {
         INDEX idx_mb_direction (direction)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
+
+    // Safe additive migration for Shareholder View Portal login (phone/email + password)
+    try {
+      const dbName = process.env.DB_NAME || "solvex_db";
+      const [shCols]: any = await pool.query(
+        `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'shareholders'`,
+        [dbName]
+      );
+      const colNames = new Set((shCols || []).map((c: any) => String(c.COLUMN_NAME).toLowerCase()));
+      if (!colNames.has("password_hash")) {
+        await pool.query("ALTER TABLE shareholders ADD COLUMN password_hash VARCHAR(255) NULL AFTER email");
+      }
+      if (!colNames.has("portal_enabled")) {
+        await pool.query("ALTER TABLE shareholders ADD COLUMN portal_enabled TINYINT(1) NOT NULL DEFAULT 1 AFTER password_hash");
+      }
+    } catch (migErr: any) {
+      console.warn("Shareholder portal migration warning:", migErr?.message);
+    }
 
     tablesInitialized = true;
   } catch (err: any) {
@@ -263,6 +282,8 @@ const normalizeShareholder = (row: any, paymentsCount?: number) => ({
   bankName: row.bank_name || null,
   bankAccountNo: row.bank_account_no || null,
   notes: row.notes || null,
+  hasPortalPassword: Boolean(row.password_hash),
+  portalEnabled: row.portal_enabled !== 0 && row.portal_enabled !== false,
   paymentsCount: paymentsCount ?? (Number(row.payments_count) || 0),
   lastPaymentDate: row.last_payment_date || null,
   createdBy: row.created_by_name || null,
@@ -565,21 +586,38 @@ export const createShareholder = async (
         ? String(body.joinDate)
         : todayIso();
 
+    const rawPortalPassword =
+      typeof body.password === "string" ? body.password.trim() : "";
+    if (rawPortalPassword && rawPortalPassword.length < 6) {
+      await connection.rollback();
+      res.status(400).json({
+        success: false,
+        message: "Portal password must be at least 6 characters long.",
+      });
+      return;
+    }
+    const passwordHash = rawPortalPassword
+      ? await bcrypt.hash(rawPortalPassword, 10)
+      : null;
+    const portalEnabled = body.portalEnabled === false ? 0 : 1;
+
     const [insertRes]: any = await connection.query(
       `INSERT INTO shareholders (
-        shareholder_code, name, phone, email, address, photo_url,
+        shareholder_code, name, phone, email, password_hash, portal_enabled, address, photo_url,
         nid_number, nid_front_url, nid_back_url,
         nominee_name, nominee_relation, nominee_phone, nominee_nid, nominee_address,
         nominee_photo_url, nominee_nid_front_url, nominee_nid_back_url, nominee_notes,
         share_percent, committed_amount, paid_amount, due_amount, payment_status,
         join_date, status, bank_name, bank_account_no, notes,
         created_by, created_by_name
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'unpaid', ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'unpaid', ?, ?, ?, ?, ?, ?, ?)`,
       [
         code,
         name,
         phone,
         body.email ? String(body.email).trim() : null,
+        passwordHash,
+        portalEnabled,
         body.address ? String(body.address).trim() : null,
         body.photoUrl ? String(body.photoUrl).trim() : null,
         body.nidNumber ? String(body.nidNumber).trim() : null,
@@ -779,11 +817,35 @@ export const updateShareholder = async (
     const strOrNull = (val: any, fallback: any) =>
       val !== undefined ? (val ? String(val).trim() : null) : fallback;
 
+    const rawPortalPassword =
+      typeof body.password === "string" ? body.password.trim() : "";
+    if (rawPortalPassword && rawPortalPassword.length < 6) {
+      await connection.rollback();
+      res.status(400).json({
+        success: false,
+        message: "Portal password must be at least 6 characters long.",
+      });
+      return;
+    }
+    const nextPasswordHash = rawPortalPassword
+      ? await bcrypt.hash(rawPortalPassword, 10)
+      : existing.password_hash || null;
+    const nextPortalEnabled =
+      body.portalEnabled !== undefined
+        ? body.portalEnabled
+          ? 1
+          : 0
+        : existing.portal_enabled !== 0
+        ? 1
+        : 0;
+
     await connection.query(
       `UPDATE shareholders
        SET name = ?,
            phone = ?,
            email = ?,
+           password_hash = ?,
+           portal_enabled = ?,
            address = ?,
            photo_url = ?,
            nid_number = ?,
@@ -810,6 +872,8 @@ export const updateShareholder = async (
         nextName,
         nextPhone,
         strOrNull(body.email, existing.email),
+        nextPasswordHash,
+        nextPortalEnabled,
         strOrNull(body.address, existing.address),
         strOrNull(body.photoUrl, existing.photo_url),
         strOrNull(body.nidNumber, existing.nid_number),
